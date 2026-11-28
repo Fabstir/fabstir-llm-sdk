@@ -122,6 +122,12 @@ export interface IHostManager {
   findHostsForModels(modelIds: readonly string[], opts?: FindHostsOptions): Promise<Map<string, HostInfo[]>>;
 
   /**
+   * Whether the host accepts image input (1.39.36): 'supported' | 'unsupported' from node 8.67.2's
+   * capabilities.imageInput, 'unknown' for an older node or a failed read. Ask before funding a chat with images.
+   */
+  getImageInputSupport(apiUrl: string, hostAddress?: string): Promise<'supported' | 'unsupported' | 'unknown'>;
+
+  /**
    * Check if host supports a specific model
    */
   hostSupportsModel(hostAddress: string, modelId: string): Promise<boolean>;

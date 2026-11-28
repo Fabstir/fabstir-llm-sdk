@@ -35,6 +35,7 @@ import type { WebSearchCapabilities } from '../types/web-search.types';
 import { getImageGenerationCapabilitiesFromHost } from '../utils/host-image-generation-capabilities';
 import type { ImageGenerationCapabilities } from '../types/image-generation.types';
 import { RegionPolicy } from '../utils/region-policy';
+import { readImageInputSupport, type ImageInputSupport } from '../utils/host-image-input';
 import { mapWithConcurrency, DISCOVERY_CONCURRENCY } from '../utils/concurrency';
 
 import type { FindHostsOptions } from '../interfaces/IHostManager';
@@ -1277,6 +1278,17 @@ export class HostManager {
     }
 
     return getWebSearchCapabilitiesFromHost(hostApiUrl);
+  }
+
+  /**
+   * Whether the host accepts image input (1.39.36): `'supported'` / `'unsupported'` from node 8.67.2's
+   * `capabilities.imageInput`, `'unknown'` for an older node or a failed read. One GET `<apiUrl>/v1/version` (3 s). Ask it
+   * before funding a chat whose message carries images. In a storage region the host must be listed (else
+   * REGION_HOST_NOT_ALLOWED, nothing contacted).
+   */
+  async getImageInputSupport(apiUrl: string, hostAddress?: string): Promise<ImageInputSupport> {
+    this.regionPolicy.assertHost({ address: hostAddress, endpoint: apiUrl, job: 'probe' }, this.regionTransform);
+    return (await readImageInputSupport(apiUrl)).support;
   }
 
   /** The storage region's host gate (1.39.27), installed by FabstirSDKCore for its region. */

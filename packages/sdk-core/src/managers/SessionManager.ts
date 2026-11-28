@@ -78,6 +78,7 @@ import { toServeBackError, firstResponseTimeoutMs } from '../utils/training-serv
 import { submitTrainingWs } from '../utils/training-ws';
 import type { TrainingHandle, TrainingWsOptions } from '../utils/training-ws';
 import type { TrainingJob } from '../types/training.types';
+import { readImageInputSupport, imageInputRefusal, type ImageInputSupport } from '../utils/host-image-input';
 
 /**
  * Check if a string is a bytes32 hash (0x + 64 hex chars)
@@ -423,6 +424,8 @@ export class SessionManager implements ISessionManager {
   /** How long a failed probe makes sharedConnectionHoldsKey re-init without asking again. */
   static HOLDS_KEY_PROBE_RETRY_MS = 60_000;
   /** The one job in flight per session id (1.39.14, IMPLEMENTATION-SESSION-JOB-EXCLUSIVE G1). */
+  /** Each session host's answer on image input (1.39.36 I2), kept once the host answered. */
+  private imageInputBySession = new Map<string, ImageInputSupport>();
   /** The session_init_ack counts (node 8.67.1) per connection that carried an init (1.39.35). */
   private initAckCounts = new WeakMap<object, { otherConnections: number; workInFlight: number }>();
   private jobsInFlight: Map<string, SessionJobKind> = new Map();
@@ -751,6 +754,25 @@ export class SessionManager implements ISessionManager {
    * A re-registered session may name another node, model, job or lora: forget what its node reported, and unbind its key
    * from the shared connection it owns, so the next operation inits with the new record (Milestone B round 5).
    */
+  /**
+   * Refuses (IMAGE_INPUT_UNAVAILABLE) when the session's host reports no vision path (1.39.36 I2). Its /v1/version is read
+   * once per session and kept once the host answers; an unknown answer (an older node, a failed read) sends as before.
+   */
+  private async refuseImagesIfUnsupported(sessionId: string, endpoint: string): Promise<void> {
+    let support = this.imageInputBySession.get(sessionId);
+    if (support === undefined) {
+      const read = await readImageInputSupport(SessionManager.nodeRestBase(endpoint));
+      support = read.support;
+      if (read.answered) this.imageInputBySession.set(sessionId, support);
+    }
+    if (support === 'unsupported') {
+      throw new SDKError(
+        'This host does not accept image input (no vision path): the message was not sent and nothing was billed. Choose a host whose image input is supported, or send the message without images.',
+        'IMAGE_INPUT_UNAVAILABLE', { retryable: false, sessionId, source: 'sdk' },
+      );
+    }
+  }
+
   private forgetSessionTransportFacts(sessionId: string): void {
     // Adopted from elsewhere (a card service, a reload): it may already be settled (1.39.21 S1)
     this.markMaySettle(sessionId);
@@ -759,6 +781,7 @@ export class SessionManager implements ISessionManager {
     this.settledNoticeNodes.delete(sessionId);
     this.settledRestNodes.delete(sessionId);
     this.jobCompletionNodes.delete(sessionId);
+    this.imageInputBySession.delete(sessionId);
     this.holdsKeyProbeFailedAt.delete(sessionId);
     if (this.wsSessionId === sessionId) {
       this.sessionKeyGeneration = undefined;
@@ -1587,6 +1610,13 @@ export class SessionManager implements ISessionManager {
     prompt: string,
     options?: PromptOptions
   ): Promise<string> {
+    // The REST route never reads images (node 8.67.2 answers 400): refused before anything, never dropped (1.39.36 I6)
+    if (options?.images && options.images.length > 0) {
+      throw new SDKError(
+        'Image attachments are not supported by sendPrompt() (REST). Use sendPromptStreaming() with options.images instead.',
+        'IMAGES_NOT_SUPPORTED', { retryable: false },
+      );
+    }
     if (!this.initialized) {
       throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
     }
@@ -1757,6 +1787,8 @@ export class SessionManager implements ISessionManager {
     // Before image routing, which swallows generateImage's errors into the LLM path.
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionIdStr, session);   // 1.39.21 S2
+    // A host without a vision path refuses images (node 8.67.2): refused here first, nothing sent (1.39.36 I2)
+    if (options?.images && options.images.length > 0) await this.refuseImagesIfUnsupported(sessionIdStr, endpoint);
 
     // Auto-detect image generation intent (like search intent auto-detection)
     const imageIntent = analyzePromptForImageIntent(prompt);
@@ -2360,6 +2392,9 @@ export class SessionManager implements ISessionManager {
     } catch (error: any) {
       if (error instanceof ContextLimitError) throw error;
       if (error?.code === 'SESSION_AUTH_DENIED') throw error;   // 8.54.0 vault gate: the caller branches on this code
+      // The host's image refusals (node 8.67.2) under their own codes, from the encrypted and plaintext paths (1.39.36 I3)
+      const imageRefusal = imageInputRefusal(error);
+      if (imageRefusal) throw imageRefusal;
       // The SDK's own host-gate and region refusals keep their codes (1.39.27)
       if (HOST_GATE_CODES.has(error?.code) || error?.code === 'WEB_SEARCH_REFUSED_IN_REGION') throw error;
       // 1.39.21: the settled-session refusals reach the caller as themselves (open a new session / retry the read)
@@ -3632,6 +3667,7 @@ export class SessionManager implements ISessionManager {
     this.settledOnChain.clear();
     this.settledByNode.clear();
     this.lastGatedAt.clear();
+    this.imageInputBySession.clear();
     if (this.wsClient?.isConnected()) {
       this.wsClient.disconnect();
     }

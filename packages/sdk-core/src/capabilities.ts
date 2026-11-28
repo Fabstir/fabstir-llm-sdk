@@ -163,4 +163,6 @@ export const SDK_CAPABILITIES = Object.freeze({
   s5AutoReconnect: true,
   /** closeUnsubmittedSession resolves 'deferred' when another connection or work in flight holds the job (1.39.35; node 8.67.1). */
   closeUnsubmittedDeferred: true,
+  /** HostManager.getImageInputSupport, the SDK's refusal of images to a host without vision, and the host's image refusals as typed errors (1.39.36). */
+  imageInputSupport: true,
 } as const);

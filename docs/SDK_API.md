@@ -3809,6 +3809,38 @@ async findHostsForModel(modelId: string, opts?: { inRegion?: boolean }): Promise
 `opts.inRegion` (1.39.33): only the hosts the storage region allows. Global keeps all. Without the option, the result
 is as before. The hosts' reads now run in parallel, at most 8 at a time.
 
+### getImageInputSupport (1.39.36)
+
+Whether a host accepts image input. A host reads images only when it has a vision path configured; it is a property
+of the host, not of the model.
+
+```typescript
+async getImageInputSupport(apiUrl: string, hostAddress?: string): Promise<'supported' | 'unsupported' | 'unknown'>
+```
+
+- One `GET <apiUrl>/v1/version` (3 s), reading node 8.67.2's `capabilities.imageInput`. An older node (no
+  `capabilities`), a non-boolean value, a non-2xx answer or a failed read gives `'unknown'`. That means "cannot tell",
+  not "no".
+- In a storage region the host must be listed (else `REGION_HOST_NOT_ALLOWED`, nothing contacted).
+- Use it before funding a chat whose message carries images, and hide or disable attachments for `'unsupported'`.
+  In the card flow the payment service funds the session before the SDK sees it, so only the UI can ask in time.
+
+Sending images (`sessionManager.sendPromptStreaming(id, prompt, onToken, { images })`):
+- To a host that reports `'unsupported'`, the SDK refuses first with `SDKError` `IMAGE_INPUT_UNAVAILABLE`
+  (`retryable: false`). Nothing is sent and nothing is billed. The host is asked once per session, and an
+  `'unknown'` host is sent to as before.
+- The host's own refusals (node 8.67.2) reject under their own codes, with `details.nodeCode` and
+  `retryable: false`. Before 1.39.36 they arrived wrapped as `WS_PROMPT_ERROR`. In each case nothing is billed and
+  the session stays open.
+  - `IMAGE_INPUT_UNAVAILABLE`: the host has no vision path.
+  - `IMAGE_INPUT_FAILED`: an image could not be read.
+  - `IMAGE_INPUT_TOO_MANY`: more than the host's per-message cap (8 unless the host sets another); split the
+    message.
+- `sendPrompt` (REST) with images rejects `IMAGES_NOT_SUPPORTED`. The REST route never reads images, and before
+  1.39.36 they were silently dropped.
+- `IMAGE_INPUT_CODES` and the `ImageInputSupport` type are exported. Capability flag:
+  `SDK_CAPABILITIES.imageInputSupport`.
+
 ### findHostsForModels (1.39.33)
 
 The hosts of many models in one pass: 1 + 2 × active hosts chain reads, however many models.

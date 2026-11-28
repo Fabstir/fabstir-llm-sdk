@@ -213,6 +213,7 @@ describe('SDK_CAPABILITIES (D22)', () => {
       closeUnsubmittedSession: true,
       s5AutoReconnect: true,
       closeUnsubmittedDeferred: true,
+      imageInputSupport: true,
     });
   });
 });

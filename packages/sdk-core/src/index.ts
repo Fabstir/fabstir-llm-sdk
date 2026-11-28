@@ -178,6 +178,7 @@ export { ContextLimitError } from './errors/context-errors';
 // Export image generation errors
 export { ImageGenerationError } from './errors/image-generation-errors';
 export { analyzePromptForImageIntent, type ImageIntentResult } from './utils/image-intent-analyzer';
+export { IMAGE_INPUT_CODES, type ImageInputSupport } from './utils/host-image-input';
 export { RAG_CONTEXT_START_MARKER, RAG_CONTEXT_END_MARKER } from './utils/rag-prompt';
 
 // Canonical LTX megapixel-frame token count — the exact maths generate() uses for the over-claim
@@ -274,5 +275,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.35';
+export const VERSION = '1.39.36';
 export const SDK_TYPE = 'browser';
