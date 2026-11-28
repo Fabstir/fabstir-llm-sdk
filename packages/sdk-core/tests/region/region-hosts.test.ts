@@ -140,7 +140,7 @@ describe('SessionManager gates, empty UK list: every path refuses before any con
     await expect(m.generateImage('7', 'a cat')).rejects.toMatchObject(REGION);
     await expect(m.generateEmbeddings(7n, ['a'])).rejects.toMatchObject(REGION);
     m.sessions.get('7').status = 'paused';
-    await expect(m.resumeSession(7n)).rejects.toMatchObject(REGION);
+    await expect(m.resumeSession(7n)).rejects.toMatchObject({ code: 'SESSION_PAUSE_UNSUPPORTED' });   // 1.39.34: refused before any region check, nothing is contacted
     m.sessions.get('7').status = 'active';
     m.wsClient = { isConnected: () => true, sendMessage: vi.fn(), onMessage: vi.fn() };
     m.sessions.get('7').ragContext = { vectorDbId: 'db' };

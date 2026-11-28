@@ -161,4 +161,6 @@ export const SDK_CAPABILITIES = Object.freeze({
   closeUnsubmittedSession: true,
   /** StorageManager redials S5 after a drop in every environment (Node included) and gates S5 calls on the connection (1.39.30). */
   s5AutoReconnect: true,
+  /** closeUnsubmittedSession resolves 'deferred' when another connection or work in flight holds the job (1.39.35; node 8.67.1). */
+  closeUnsubmittedDeferred: true,
 } as const);

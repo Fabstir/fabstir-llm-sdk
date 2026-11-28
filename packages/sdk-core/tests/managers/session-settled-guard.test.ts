@@ -369,11 +369,10 @@ describe('Review round 1', () => {
     expect(rag).not.toHaveBeenCalled();
   });
 
-  it('m: pauseSession marks the socket owner before closing; clearSessions drops every mark with the sessions', async () => {
+  it('m: clearSessions drops every mark with the sessions (pauseSession, which marked, is refused since 1.39.34)', async () => {
     const { mgr } = manager();
     await upload(mgr);
-    mgr.maySettle.clear();
-    await mgr.pauseSession(B).catch(() => {});   // B is active; the socket is A's
+    mgr.markMaySettle('1433');
     expect(mgr.maySettle.has('1433')).toBe(true);
     mgr.clearSessions();
     expect(mgr.maySettle.size).toBe(0);

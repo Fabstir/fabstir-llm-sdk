@@ -326,6 +326,14 @@ export interface ExternalSessionConfig {
   onServeBackError?: (error: TrainingError) => void;
 }
 
+/** The refusal of pauseSession / resumeSession (1.39.34): the host protocol has no pause. */
+function pauseUnsupported(method: string): SDKError {
+  return new SDKError(
+    `${method} is not supported: a host session cannot be paused — closing its connection makes the host settle it and refund the unused deposit. Use endSession to end a session, or keep its connection open.`,
+    'SESSION_PAUSE_UNSUPPORTED', { retryable: false },
+  );
+}
+
 export class SessionManager implements ISessionManager {
   private paymentManager: PaymentManager;
   private storageManager: StorageManager;
@@ -415,6 +423,8 @@ export class SessionManager implements ISessionManager {
   /** How long a failed probe makes sharedConnectionHoldsKey re-init without asking again. */
   static HOLDS_KEY_PROBE_RETRY_MS = 60_000;
   /** The one job in flight per session id (1.39.14, IMPLEMENTATION-SESSION-JOB-EXCLUSIVE G1). */
+  /** The session_init_ack counts (node 8.67.1) per connection that carried an init (1.39.35). */
+  private initAckCounts = new WeakMap<object, { otherConnections: number; workInFlight: number }>();
   private jobsInFlight: Map<string, SessionJobKind> = new Map();
   /** Serializes init handshakes so two mint->send->ack sequences cannot interleave. */
   private initChain: Promise<void> = Promise.resolve();
@@ -2677,7 +2687,7 @@ export class SessionManager implements ISessionManager {
    * Refuses with the usual session codes (`SESSION_NOT_FOUND`, `SESSION_NOT_ACTIVE`, `SESSION_JOB_IN_FLIGHT`, …) before
    * any connection. A failed init throws and leaves the session active, so the call can be retried.
    */
-  async closeUnsubmittedSession(sessionId: bigint | string): Promise<'closed' | 'already-settled'> {
+  async closeUnsubmittedSession(sessionId: bigint | string): Promise<'closed' | 'already-settled' | 'deferred'> {
     const sid = String(sessionId);
     if (!this.sessions.has(sid)) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
     this.refuseIfJobInFlight(sid);   // a second init would replace a running job's key on a node without the marker
@@ -2694,9 +2704,16 @@ export class SessionManager implements ISessionManager {
       }
       try {
         if (this.settledOnChain.has(sid) || this.settledByNode.has(sid)) return 'already-settled';   // its notice came with the ack
+        // Who else holds the job (node 8.67.1; unknown on older nodes, which keep 'closed'). This instance's own shared,
+        // inited connection to the session is one of them, and the endSession below closes it too (1.39.35 C3).
+        const counts = this.initAckCounts.get(transport.wsClient);
+        const ownShared = this.wsSessionId === sid && this.wsClient !== undefined && this.wsClient !== transport.wsClient
+          && this.sessionKeyClient === this.wsClient && this.wsClient.isConnected();
         // Ended before the close, so nothing new starts on it; this also closes the session's own shared connection,
         // which would otherwise hold the host's completion open.
         await this.endSession(BigInt(sid));
+        // Another connection or work in flight: the host completes when the last one closes, not now.
+        if (counts && (counts.otherConnections - (ownShared ? 1 : 0) > 0 || counts.workInFlight > 0)) return 'deferred';
         return 'closed';
       } finally {
         await transport.wsClient.disconnect();
@@ -2930,6 +2947,11 @@ export class SessionManager implements ISessionManager {
           console.warn(`[SDK:encryptedInit:11] Got session_init_ack - init complete`);
           clearTimeout(timeout);
           unsubscribe();
+          // Node 8.67.1 (init-ack-connection-count): who else holds the job, read by closeUnsubmittedSession (1.39.35).
+          const other = data.other_connections, work = data.work_in_flight;
+          if (Number.isInteger(other) && Number.isInteger(work)) {
+            this.initAckCounts.set(ws, { otherConnections: other, workInFlight: work });
+          }
           // Bind the key's lifetime to the connection that carried the init. The
           // node registered it against this connection; a later one has no
           // session for it.
@@ -3330,60 +3352,22 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Resume a session
+   * Refused (1.39.34): the host protocol has no pause. Closing a session's connection makes the host settle it — the
+   * unused deposit is refunded — so a "paused" session could never be resumed, and the old reconnect dialled the host's
+   * wallet address as if it were a host name. Nothing changes and no host is contacted.
+   * @throws SDKError SESSION_PAUSE_UNSUPPORTED (not retryable)
    */
-  async resumeSession(sessionId: bigint): Promise<void> {
-    if (!this.initialized) {
-      throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
-    }
-
-    const session = this.sessions.get(sessionId.toString());
-    if (!session) {
-      throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
-    }
-
-    if (session.status !== 'paused') {
-      throw new SDKError(`Cannot resume session in ${session.status} state`, 'INVALID_STATE');
-    }
-    this.assertRegionHost({ address: session.provider, endpoint: session.endpoint, job: 'session' });   // 1.39.27
-
-    session.status = 'active';
-
-    // Reconnect WebSocket if needed
-    if (!this.wsClient?.isConnected()) {
-      // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
-      if (this.wsClient) this.markMaySettle(this.wsSessionId);
-      this.wsClient = new WebSocketClient(`wss://${session.provider}/ws`);
-      this.wsSessionId = sessionId.toString();   // owned from creation (Milestone B review M3)
-      this.watchConnectionIdentity(this.wsClient);
-      await this.wsClient.connect();
-    }
+  async resumeSession(_sessionId: bigint): Promise<void> {
+    throw pauseUnsupported('resumeSession');
   }
 
   /**
-   * Pause a session
+   * Refused (1.39.34): closing the connection to pause would make the host settle the session (and it closed whichever
+   * session held the shared connection). End a session with `endSession`; keep one open by keeping its connection.
+   * @throws SDKError SESSION_PAUSE_UNSUPPORTED (not retryable)
    */
-  async pauseSession(sessionId: bigint): Promise<void> {
-    if (!this.initialized) {
-      throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
-    }
-
-    const session = this.sessions.get(sessionId.toString());
-    if (!session) {
-      throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
-    }
-
-    if (session.status !== 'active') {
-      throw new SDKError(`Cannot pause session in ${session.status} state`, 'INVALID_STATE');
-    }
-
-    session.status = 'paused';
-
-    // Disconnect WebSocket to save resources
-    if (this.wsClient?.isConnected()) {
-      this.markMaySettle(this.wsSessionId);   // its connection closes (1.39.21)
-      await this.wsClient.disconnect();
-    }
+  async pauseSession(_sessionId: bigint): Promise<void> {
+    throw pauseUnsupported('pauseSession');
   }
 
   /**

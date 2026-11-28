@@ -70,12 +70,12 @@ export interface ISessionManager {
   getActiveSessions(userAddress: string): Promise<SessionJob[]>;
   
   /**
-   * Resume a session
+   * Refused since 1.39.34 (SESSION_PAUSE_UNSUPPORTED): the host protocol has no pause.
    */
   resumeSession(sessionId: bigint): Promise<void>;
   
   /**
-   * Pause a session
+   * Refused since 1.39.34 (SESSION_PAUSE_UNSUPPORTED): closing the connection would make the host settle the session.
    */
   pauseSession(sessionId: bigint): Promise<void>;
   
@@ -128,7 +128,7 @@ export interface ISessionManager {
    * End a session the host has not been told about (1.39.29): the encrypted session start a job makes, then a clean
    * close with no job frame, so the host completes it with nothing billed. `'already-settled'` when it already was.
    */
-  closeUnsubmittedSession(sessionId: bigint | string): Promise<'closed' | 'already-settled'>;
+  closeUnsubmittedSession(sessionId: bigint | string): Promise<'closed' | 'already-settled' | 'deferred'>;
 
   /**
    * The shared connection's generation (changes on every reconnect); `undefined` with no shared connection.

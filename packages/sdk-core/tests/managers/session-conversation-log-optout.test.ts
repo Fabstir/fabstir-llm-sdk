@@ -212,6 +212,7 @@ describe('SDK_CAPABILITIES (D22)', () => {
       storageRegion: true,
       closeUnsubmittedSession: true,
       s5AutoReconnect: true,
+      closeUnsubmittedDeferred: true,
     });
   });
 });

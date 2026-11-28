@@ -1108,7 +1108,14 @@ Ends a session the host has not been told about, such as a funded or adopted ses
 const outcome = await sessionManager.closeUnsubmittedSession(sessionId);   // bigint | string
 // 'closed': the host was given the session start and then the close; it completes the session with nothing billed
 // 'already-settled': the chain or the node had already settled it; no connection was made
+// 'deferred' (1.39.35): another connection, such as another tab, or work in flight still holds the session; the host
+//             completes it when the last one closes, not now. Ended here all the same; do not show it as refunded yet
 ```
+
+- `'deferred'` needs node 8.67.1 or later, whose `session_init_ack` carries `other_connections` and `work_in_flight`
+  (feature `init-ack-connection-count`). On an older node the result is `'closed'` as before. This SDK's own shared
+  connection to the same session is not counted as "another", because this call closes it too. Capability flag:
+  `SDK_CAPABILITIES.closeUnsubmittedDeferred`.
 
 - It runs the same encrypted session start a job makes (connect, `encrypted_session_init`, the host's ack), with every
   job guard: active session, endpoint, storage region, the settled read. It then closes the connection cleanly. It
@@ -1375,21 +1382,19 @@ async getSessionHistory(
 }>
 ```
 
-### resumeSession
-
-Resumes a paused session.
+### resumeSession / pauseSession (refused since 1.39.34)
 
 ```typescript
-async resumeSession(sessionId: bigint): Promise<void>
+async resumeSession(sessionId: bigint): Promise<void>   // always rejects
+async pauseSession(sessionId: bigint): Promise<void>    // always rejects
 ```
 
-### pauseSession
-
-Pauses an active session.
-
-```typescript
-async pauseSession(sessionId: bigint): Promise<void>
-```
+Both reject with `SDKError` `SESSION_PAUSE_UNSUPPORTED` (`retryable: false`), change nothing and contact no host. The
+host protocol has no pause: closing a session's connection makes the host settle it and refund the unused deposit, so a
+paused session could never be resumed. Before 1.39.34, `pauseSession` closed the shared connection, whichever session
+it served, and `resumeSession` dialled the host's wallet address as a host name. Use `endSession` to end a session;
+to keep one, keep its connection open. `resumeSessionWithChain`, which restores a stored session into memory, is
+unchanged.
 
 ### generateEmbeddings
 
