@@ -91,9 +91,14 @@ A decentralised marketplace where smart contracts handle coordination, P2P conne
    - Only 32-byte hash + CID submitted on-chain (737x size reduction)
    - Mathematical certainty of computation
 
-4. **Decentralised Storage**
+4. **Decentralised, Confidential Storage**
    - Enhanced S5.js (Sia Foundation grant funded)
    - All conversations encrypted before storage
+   - **Sealed by default**: conversation logs, user settings, session groups and document-search (RAG) data are encrypted
+     client-side with keys derived from the user's own identity, then stored under opaque per-identity paths, so a
+     storage node sees neither content nor which conversation is which
+   - Self-healing connection: storage reconnects on its own after a network drop or portal restart, and a write waits
+     for the connection rather than being silently lost
    - STARK proofs persisted on Sia network
    - No centralised databases or servers
    - Content-addressed, verifiable storage
@@ -126,6 +131,10 @@ A decentralised marketplace where smart contracts handle coordination, P2P conne
    - Browser-compatible (@fabstir/sdk-core)
    - One SDK that handles the whole flow: wallet sign-in, payments, encrypted chat sessions, host discovery, storage, encryption, document search, and video transcoding
    - Real-time streaming responses
+   - Image (vision) input on hosts that have a vision path: the SDK reads each host's capability, refuses images to a
+     host that cannot read them before anything is sent or billed, and reports the host's image errors under their own
+     codes
+   - Fast model discovery: every model's hosts in one pass (about 1–2 s on a public RPC, previously 30–45 s)
    - Simple integration (5 lines to start)
    - Open source and auditable
 
@@ -168,6 +177,7 @@ A decentralised marketplace where smart contracts handle coordination, P2P conne
 - **Verifiable provenance**: an attestation binds prompt, seed, parameters, and the byte-exact input images and control video to the output; the client recomputes the commitment, and the attestation hash is anchored on-chain at settlement — the product UI shows a "✓ verified" badge the user's own browser computed
 - **Now inside Blender**: all four modes run in a native Blender 5.x extension in the Video Sequence Editor — the artist works with the strips already on the timeline (a prompt, a keyframe still, two stills to bridge, or a movie strip plus a reference still to restyle) and the finished clip replaces the placeholder in place, billed to the estimate and settled on-chain to the unit (SD/720p/1080p proven live, including a restyle that follows the control clip's motion and camera); the extension conforms the control strip to the job's fps/duration, adds the delivered audio as a frame-aligned sound strip, and records each clip's session id, proof CID, seed, and billing on the strip — a pure protocol client, so the host node is unchanged, and the LTX 2.3 pipeline is HDR- and EXR-native
 - Input stills and control clips encrypted client-side (stills up to 32 MB); pinned, hash-committed templates mean clients send typed parameters, never executable graphs
+- **VFX passes on a finished clip**: further template modes run on a clip after generation, among them Refine Details (up to 4K), Slow Motion (a speed factor from 0.025 to 1.0) and Relight, with sessions that last as long as the pass needs (up to four hours for relight)
 
 
 13. **Model Fine-Tuning (LoRA/QLoRA)** — the same rail, now training rather than only inferring
@@ -179,6 +189,22 @@ A decentralised marketplace where smart contracts handle coordination, P2P conne
 - **Serve it back on the same network**: the finished adapter attaches to an ordinary chat session, one adapter per session, never visible to other sessions on the same base model, unloaded when the session ends
 - **Both sides count identically, by construction rather than by hope**: the client declares a token count to size the escrow and the host re-counts it, so the two implementations are pinned to a frozen fixture built from the exact tokenizer bytes the template names. A silent divergence would reject honest jobs, which is why it is tested rather than assumed
 - Honest about what is public: the artifacts stay private, but attestations are on-chain, so a run's template, host, token volume and cadence are publicly linkable — which reveals training *scale*, and we say so rather than imply otherwise
+
+14. **UK Sovereign Storage Region** — for work that must stay on UK infrastructure
+
+- A session can be bound to the **UK region** (`storageRegion: 'uk'`); Global remains the default and is unchanged
+- **Storage stays in the UK**: a UK session uses only the UK S5 portal — never the Global portal or public S5 peers. A full network capture of a UK session showed exactly three destinations: the UK portal, the application's own backend, and the chain RPC
+- **A separate UK identity**: the UK storage identity is derived from the user's seed with its own key schedule, so UK and Global storage keys are unrelated; an identity derived from a public wallet address is refused in a region
+- **Compute stays on approved UK hosts**: every job type (chat, embeddings, image, transcode, video, training) is refused before any contact unless the host is on the region's host list at its exact registered address; host discovery and model availability count only those hosts
+- **The host list is signed by the owner, not built into the software**: the SDK fetches the list at run time and accepts it only with a valid owner signature (with an expiry, and an older list can never replace a newer one), so approving or withdrawing a UK host needs no software release; if no valid list is available, UK jobs are refused rather than sent elsewhere
+- **No web search in a region**: prompt text is never sent to an outside search provider; requests carry an explicit "no search" that UK hosts honour
+- Registration with the UK portal is confirmed end to end: a backend that is not region-aware is refused at sign-in, so a UK identity is never registered on the Global portal by mistake
+
+15. **Card Payments** — pay by card, settle on-chain
+
+- A payment service funds sessions on the user's behalf from a card-funded vault; hosts serving vault-paid sessions admit only connections the service has authorised for that session
+- **Nothing billed for work not done**: a funded session abandoned before its first message is closed so the host completes it with nothing billed and the deposit returns, also after a page reload; if another tab still holds the session, the SDK reports the close as deferred rather than claiming a refund
+- A session settles when its last connection closes, with only proven work paid to the host
 
 ## How It Works
 
@@ -289,6 +315,10 @@ Client Wallet → Smart Contract → Host Discovery → P2P WebSocket (encrypted
 - ✅ Forward secrecy (ephemeral session keys)
 - ✅ Sender authentication (ECDSA signatures)
 - ✅ Evidence-based slashing for host misbehavior
+- ✅ Confidential storage: conversation logs, settings, session groups and RAG data sealed client-side under opaque per-identity paths
+- ✅ UK sovereign storage region: UK-only storage portal, a separate UK identity, no web search, and jobs only on owner-approved UK hosts
+- ✅ Owner-signed regional host list, verified by the SDK before any regional job (fail-closed)
+- ✅ Encrypted video, transcode and training jobs only to hosts on a configured allow-list (fail-closed)
 
 **Encryption boundary (honest scoping):** End-to-end encryption protects content **in transit and at rest** — no platform, proxy, or storage node ever sees it. The host you select does decrypt in memory to run inference; that is what "end-to-end" means here (client-to-host, no intermediary), not computation on ciphertext. Plaintext is transient and never persisted unencrypted. Host-blind _in-use_ privacy is the role of confidential computing (TEE), on the roadmap; sensitive inputs can also be pre-processed client-side today so only derived data (e.g. vectors) reaches the host.
 
@@ -429,7 +459,7 @@ Client Wallet → Smart Contract → Host Discovery → P2P WebSocket (encrypted
 - GDPR-compliant by design (encrypted, user-controlled data)
 - HIPAA-ready architecture (no third-party data exposure)
 - Immutable audit trails (blockchain-based)
-- Data sovereignty (choose geographic regions for compute)
+- Data sovereignty: a UK region is live (UK-only storage, owner-approved UK hosts); further regions follow the same design
 
 ### 4. **Efficient Economics**
 
@@ -603,6 +633,24 @@ Client Wallet → Smart Contract → Host Discovery → P2P WebSocket (encrypted
 - Resolution ladder live through 1440p (4K staged behind a final contract check); **user-selectable 5–15 s clips at 24–50 fps** with generated audio, $0.04–$0.40 per clip through 1440p on test pricing
 - Client-side provenance verification shipping in the chat UI: "✓ verified" badge (input binding) upgrading to "verified + anchored" once the proof confirms on-chain
 - **Blender extension (live)**: all four modes inside the Video Sequence Editor of a native Blender 5.x extension — clips generated and settled on-chain to the unit from within the timeline (SD/720p/1080p proven, including a restyle following the control clip's motion and camera), with the control strip conformed to the job's fps/duration, the delivered audio added as a frame-aligned sound strip, and each strip recording its session id, proof CID, seed, and billing; the host node is unchanged, and the LTX 2.3 pipeline is HDR- and EXR-native
+
+✅ **Confidential Storage & UK Sovereign Region** (sdk-core 1.39.x)
+
+- Conversation logs, settings, session groups and RAG data sealed client-side, stored under opaque per-identity paths
+- UK storage region: UK-only S5 portal, separate UK identity, no web search, region-aware registration confirmed at sign-in
+- UK compute only on owner-approved hosts, from a host list the owner signs and the SDK verifies at run time — no software release to add or remove a host
+- The first signed list names one UK host, a workstation serving the open model Qwen3.8 Flash Next; more hosts are added by signing a new list
+
+✅ **Card Payments & Fair Settlement**
+
+- Card-funded vault sessions with host-side authorisation of the paying client
+- Refund of funded sessions abandoned before their first message, including after a page reload; deferred reporting when another tab holds the session
+
+✅ **Reliability**
+
+- Storage reconnects on its own and never loses a write made during an outage
+- Model availability in one pass (about 1–2 s, from 30–45 s); every chain read sent as its own request, so rate-limited public RPCs work
+- Per-host image-input capability with clear, typed refusals
 
 ### In Progress (Q2 2026)
 
@@ -854,11 +902,11 @@ See `.env.test` for current deployed addresses on Base Sepolia and opBNB Testnet
 
 **Core SDK capabilities** (modular — each is a self-contained part of the SDK):
 
-1. **Authentication** — wallet sign-in, decentralised storage-identity derivation
+1. **Authentication** — wallet sign-in, decentralised storage-identity derivation (a separate identity per storage region)
 2. **Payments** — deposits, withdrawals, multi-chain, multi-token
 3. **Sessions** — encrypted WebSocket conversations with streaming
-4. **Host discovery** — finding hosts, pricing, earnings, host public keys
-5. **Storage** — encrypted conversation storage (S5), user settings
+4. **Host discovery** — finding hosts, pricing, earnings, host public keys; one-pass discovery for all models; per-host image-input capability
+5. **Storage** — sealed conversation storage (S5), sealed user settings, self-healing connection
 6. **Models** — model registry, governance, approvals
 7. **Treasury** — protocol fee management, governance funds
 8. **Client tools** — reputation and usage tracking
@@ -870,6 +918,7 @@ See `.env.test` for current deployed addresses on Base Sepolia and opBNB Testnet
 14. **Transcoding** — GPU video/audio transcoding (HLS segments, GOP-level proofs, host selection)
 15. **Video generation (LTX)** — validated jobs against authenticated allow-list bundles, encrypted input stills, per-clip escrowed sessions, staged progress, capability-CID delivery, provenance verification
 16. **Fine-tuning (LoRA/QLoRA)** — pre-escrow validation against host bounds, dataset counting/sharding/encryption, per-slice settlement with owned checkpoints, input-commitment verification, adapter serve-back
+17. **Storage regions** — Global or UK: regional portal and identity, owner-signed host list verified at run time, every job gated before contact
 
 ### Encryption Specifications
 
