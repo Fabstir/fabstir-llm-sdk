@@ -55,6 +55,7 @@ import { getOrGenerateS5Seed, hasCachedSeed, cacheSeed, deriveEntropyFromSignatu
 import { equalBytes } from '@noble/ciphers/utils';
 import { resolveStorageRegion, storageRegionEntry, regionalSeedSealed, STORAGE_REGION_REFUSALS, type StorageRegion, type BuiltStorageRegion } from './config/storage-regions';
 import { RegionPolicy } from './utils/region-policy';
+import { regionHostDirectory, type RegionHostDirectory, type RegionHostListStatus } from './utils/region-host-directory';
 import { ChainRegistry } from './config/ChainRegistry';
 import { ChainId, ChainConfig } from './types/chain.types';
 import { UnsupportedChainError } from './errors/ChainErrors';
@@ -365,11 +366,41 @@ export class FabstirSDKCore extends EventEmitter {
     return clientManager;
   }
 
-  /** The host gate for this SDK's storage region (1.39.27): the region table's list, fail closed. */
+  /** The host gate for this SDK's storage region (1.39.27), fail closed. From 1.39.37 a region's list is the
+   *  owner-signed one its directory holds; Global has none and is unrestricted. */
   private regionPolicy(): RegionPolicy {
-    return this.hostGate ??= new RegionPolicy(this.getStorageRegion());   // one per SDK: its region never changes
+    return this.hostGate ??= new RegionPolicy(this.getStorageRegion(), this.regionHostDirectory());   // one per SDK: its region never changes
   }
   private hostGate?: RegionPolicy;
+
+  /** The holder of this region's signed host list: one per region in the process, shared by every SDK. None for Global. */
+  private regionHostDirectory(): RegionHostDirectory | undefined {
+    return regionHostDirectory(this.getStorageRegion());
+  }
+  /** Stops this identity's hold on the list's refresh timer; set while signed in to a region. */
+  private releaseRegionHostList?: () => void;
+
+  /**
+   * The storage region's host list as it stands (1.39.37): `unrestricted` (Global), `loaded` with its hosts and times,
+   * or `unavailable` with the reason. With no loaded list every job in the region is refused
+   * (`REGION_HOST_LIST_UNAVAILABLE`).
+   */
+  getRegionHostList(): RegionHostListStatus {
+    return this.regionHostDirectory()?.status() ?? { region: this.getStorageRegion(), state: 'unrestricted' };
+  }
+
+  /** Fetch the region's signed host list now and resolve its status. Never rejects; Global fetches nothing. */
+  async refreshRegionHostList(): Promise<RegionHostListStatus> {
+    return (await this.regionHostDirectory()?.refresh()) ?? this.getRegionHostList();
+  }
+
+  /** A regional sign-in whose list did not load says so once (plan H8): the sign-in still succeeds, storage works, jobs
+   *  refuse, and the retries are running. Judged as the list stands now, not by the fetch the sign-in began with. */
+  private warnIfNoRegionHostList(): void {
+    const status = this.getRegionHostList();
+    if (status.state !== 'unavailable') return;
+    console.warn(`[SDK] storageRegion '${status.region}': no usable host list (${status.reason}${status.detail ? `: ${status.detail}` : ''}) — jobs are refused until one loads`);
+  }
   /** The signed-in identity's addresses in a region (owner §0 S4), for setS5Seed; cleared with the identity. */
   private regionIdentityAddresses: string[] = [];
 
@@ -486,6 +517,12 @@ export class FabstirSDKCore extends EventEmitter {
     // included — refuse from now on, and no delegate payer carries over (§24 EE5). Authenticated only once the new
     // managers are up (§20 AA6, §21 BB6): until then every getter refuses NOT_AUTHENTICATED.
     this.forgetIdentity();
+    // In a region: its signed host list, fetched beside the sign-in's own steps (1.39.37; never rejects), and kept fresh
+    // from here on, so its retries run while a wallet prompt waits. Every way out of a failed or superseded sign-in
+    // goes through forgetIdentity, which releases the hold.
+    const directory = this.regionHostDirectory();
+    const hostList = directory?.load();
+    if (directory) this.releaseRegionHostList = directory.retain();
     try {
       if (method === 'metamask') {
         await this.authenticateWithMetaMask();
@@ -526,6 +563,13 @@ export class FabstirSDKCore extends EventEmitter {
       // and, with autoConnect, connected before the SDK is authenticated; a sign-out during it supersedes the sign-in.
       await this.buildBridge();
       this.assertCurrent(epoch);
+      // Global awaits nothing here. Nothing is awaited between the last check and the line after it (a sign-out in
+      // that gap would leave an authenticated SDK with no identity).
+      if (hostList) {
+        await hostList;
+        this.assertCurrent(epoch);
+        this.warnIfNoRegionHostList();
+      }
       this.authenticated = true;
     } catch (error: any) {
       if (error?.code === 'AUTH_SUPERSEDED') throw error;
@@ -1922,6 +1966,8 @@ export class FabstirSDKCore extends EventEmitter {
   private forgetIdentity(): Promise<void> {
     this.identitiesForgotten++;
     this.regionIdentityAddresses = [];
+    this.releaseRegionHostList?.();   // the list itself stays: it is the region's, not the identity's (1.39.37)
+    this.releaseRegionHostList = undefined;
     // Managers the UI still holds refuse from now on (§25 FF1, §26 GG1): disposal refuses from its first line.
     void this.vectorRAGManager?.dispose().catch(() => undefined);
     this.storageManager?.dispose();

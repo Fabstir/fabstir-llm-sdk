@@ -28,6 +28,7 @@ import {
 import { EncryptionManager } from '../../src/managers/EncryptionManager';
 import { SDK_CAPABILITIES } from '../../src/capabilities';
 import { ensureSubAccount } from '../../src/wallet';
+import { RegionHostDirectory, regionHostDirectory, replaceRegionHostDirectory } from '../../src/utils/region-host-directory';
 
 const PK = '0x' + '11'.repeat(32);
 const WALLET = new ethers.Wallet(PK);
@@ -276,11 +277,17 @@ describe('review round 1 (adversarial m3 m4; plan 6 7; the public entry point)',
     ls.getItem.mockClear();
     await signIn(sdk, 'privatekey', { privateKey: PK });
     expect(sdk.s5Seed).toBe(deriveRegionalS5Seed(BASE, 'uk'));
-    expect(ls.getItem).not.toHaveBeenCalled();
-    expect(ls.setItem).not.toHaveBeenCalled();
+    // 1.39.37 (plan H14): the one key a regional sign-in touches is the public, signed host list's — never a seed.
+    const LIST_KEY = 'fabstir-region-hosts:uk';
+    expect(ls.getItem.mock.calls.filter((c) => c[0] !== LIST_KEY)).toEqual([]);
+    expect(ls.setItem.mock.calls.filter((c) => c[0] !== LIST_KEY)).toEqual([]);
+    expect([...ls.map.values()].some((v) => v.includes(sdk.s5Seed) || v.includes(BASE))).toBe(false);
+    ls.getItem.mockClear();
+    ls.setItem.mockClear();
     const g: any = new FabstirSDKCore(cfg());
     await signIn(g, 'signer', { signer: signer(ADDR) });
     expect(ls.setItem).toHaveBeenCalledTimes(1);   // Global still caches its derived seed after sign-in
+    expect([...ls.getItem.mock.calls, ...ls.setItem.mock.calls].some((c) => c[0] === LIST_KEY)).toBe(false);   // …and touches no host list
   });
   test('Global sealing key equals the frozen 1.39.26 value (plan 6)', async () => {
     const sdk: any = new FabstirSDKCore(cfg());
@@ -345,4 +352,196 @@ test('round 3 m4: getStorageRegion reads an absent region as Global, like isRegi
   stub.config = {};
   expect(stub.getStorageRegion()).toBe('global');
   expect(stub.regionPolicy().restricted).toBe(false);
+});
+
+describe('1.39.37 T4 — the signed host list at sign-in (plan H7, H8, H15, H16)', () => {
+  const listSigner = new ethers.Wallet(ethers.id('fabstir-test-region-signer'));
+  const HOST = new ethers.Wallet(ethers.id('fabstir-test-host-a')).address;
+  const HOST_URL = 'https://a.example';
+  const listFile = () => {
+    const now = Math.floor(Date.now() / 1000);
+    const payload = JSON.stringify({ type: 'fabstir-region-hosts', version: 1, region: 'uk', issuedAt: now - 60, expiresAt: now + 30 * 86_400, hosts: [{ address: HOST, apiOrigin: HOST_URL }] });
+    return JSON.stringify({ payload, signature: listSigner.signMessageSync(payload) });
+  };
+  /** The region's shared directory, replaced by one answering from `fetchText`, with its retains and releases counted. */
+  const install = (fetchText: (url: string) => Promise<string>) => {
+    const fetched = vi.fn(fetchText);
+    const d = new RegionHostDirectory({ region: 'uk', url: 'https://lists.example/uk.json', signer: listSigner.address, fetchText: fetched });
+    const held = { now: 0, ever: 0 };
+    const retain = d.retain.bind(d);
+    d.retain = () => { const release = retain(); held.now++; held.ever++; let done = false; return () => { if (!done) { done = true; held.now--; } release(); }; };
+    replaceRegionHostDirectory('uk', d);
+    return { d, fetched, held };
+  };
+  const signIn = async (sdk: any, method = 'privatekey', options: any = { privateKey: PK }) => {
+    sdk.initializeManagers = async () => {};
+    sdk.buildBridge = async () => {};
+    return sdk.authenticate(method, options);
+  };
+  afterEach(() => { replaceRegionHostDirectory('uk', undefined); });
+
+  test('a regional sign-in loads the list once, holds it fresh while signed in, and the gate reads it', async () => {
+    const { fetched, held } = install(async () => listFile());
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    expect(sdk.getRegionHostList()).toEqual({ region: 'uk', state: 'unavailable', reason: 'NOT_LOADED' });
+    await signIn(sdk);
+    expect(fetched).toHaveBeenCalledTimes(1);
+    expect(sdk.getRegionHostList()).toMatchObject({ region: 'uk', state: 'loaded', hosts: [{ address: HOST, apiOrigin: HOST_URL }] });
+    expect(held).toEqual({ now: 1, ever: 1 });
+    expect(sdk.regionPolicy().allows({ address: HOST, endpoint: HOST_URL })).toBe(true);
+    expect(sdk.regionPolicy().allows({ address: ADDR, endpoint: HOST_URL })).toBe(false);
+    expect(ls.map.get('fabstir-region-hosts:uk')).toBe(await fetched.mock.results[0].value);   // the verified file, as fetched
+  });
+  test('the list is in place before authenticate() resolves', async () => {
+    let release!: (text: string) => void;
+    install(() => new Promise<string>((r) => { release = r; }));
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    let done = false;
+    const signing = signIn(sdk).then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(done).toBe(false);
+    expect(sdk.isAuthenticated()).toBe(false);
+    release(listFile());
+    await signing;
+    expect(sdk.isAuthenticated()).toBe(true);
+    expect(sdk.getRegionHostList().state).toBe('loaded');
+  });
+  test('a list that cannot be loaded does not fail the sign-in: jobs refuse, and the retries are running', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { held } = install(async () => { throw new Error('HTTP 503'); });
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    await expect(signIn(sdk)).resolves.toBeUndefined();
+    expect(sdk.isAuthenticated()).toBe(true);
+    expect(sdk.getRegionHostList()).toEqual({ region: 'uk', state: 'unavailable', reason: 'FETCH_FAILED', detail: 'HTTP 503' });
+    expect(() => sdk.regionPolicy().assertOpen('session')).toThrow(expect.objectContaining({ code: 'REGION_HOST_LIST_UNAVAILABLE' }));
+    expect(held.now).toBe(1);
+    expect(warn.mock.calls.some((c) => /storageRegion 'uk'.*host list.*FETCH_FAILED/.test(String(c[0])))).toBe(true);
+  });
+  test('refreshRegionHostList fetches again and resolves the status; it never rejects', async () => {
+    let fail = false;
+    const { fetched } = install(async () => { if (fail) throw new Error('down'); return listFile(); });
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    await signIn(sdk);
+    expect(await sdk.refreshRegionHostList()).toMatchObject({ state: 'loaded' });
+    expect(fetched).toHaveBeenCalledTimes(2);
+    fail = true;
+    await expect(sdk.refreshRegionHostList()).resolves.toMatchObject({ state: 'loaded' });   // the held list outlives a failed fetch
+    expect(fetched).toHaveBeenCalledTimes(3);
+  });
+  test('disconnect() stops the refresh and keeps the list; a second sign-in holds it once', async () => {
+    const { held } = install(async () => listFile());
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    await signIn(sdk);
+    await signIn(sdk);                       // signs in again over the first: its hold is released, one remains
+    expect(held).toEqual({ now: 1, ever: 2 });
+    await sdk.disconnect();
+    expect(held.now).toBe(0);
+    expect(sdk.getRegionHostList().state).toBe('loaded');
+  });
+  test('a sign-in that fails, or is superseded while the list loads, leaves nothing held', async () => {
+    const failing = install(async () => listFile());
+    await expect(signIn(new FabstirSDKCore(uk()), 'signer', { signer: signer(ADDR) })).rejects.toMatchObject({ code: 'STORAGE_REGION_SEED_REQUIRED' });
+    expect(failing.held.now).toBe(0);
+    let release!: (text: string) => void;
+    const { held } = install(() => new Promise<string>((r) => { release = r; }));
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    const signing = signIn(sdk).catch((e: any) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    await sdk.disconnect();
+    release(listFile());
+    expect(await signing).toMatchObject({ code: 'AUTH_SUPERSEDED' });
+    expect(held.now).toBe(0);
+    expect(sdk.isAuthenticated()).toBe(false);
+  });
+  test('review 3: a sign-out landing in any microtask after the bridge step never leaves an authenticated SDK with no identity (Global and UK)', async () => {
+    /** disconnect() called from a promise continuation `ticks` microtasks after the bridge step's own continuation. */
+    const race = async (sdk: any, ticks: number, method: string, options: any) => {
+      sdk.initializeManagers = async () => {};
+      let open!: () => void;
+      const bridge = new Promise<void>((r) => { open = r; });
+      sdk.buildBridge = () => bridge;
+      const signing = sdk.authenticate(method, options).then(() => 'resolved', (e: any) => `rejected ${e.code}`);
+      await new Promise((r) => setTimeout(r, 20));           // the sign-in is now waiting on the bridge step
+      let p: Promise<void> = bridge;
+      for (let i = 0; i < ticks; i++) p = p.then(() => {});
+      let disconnected: Promise<void> | undefined;
+      void p.then(() => { disconnected = sdk.disconnect(); });
+      open();
+      const outcome = await signing;
+      await new Promise((r) => setTimeout(r, 0));            // the sign-out has been issued by now, whichever came first
+      await disconnected;
+      return { outcome, authenticated: sdk.isAuthenticated(), hasSigner: sdk.signer !== undefined };
+    };
+    for (const ticks of [0, 1, 2, 3, 4, 5]) {
+      const g = await race(new FabstirSDKCore(cfg()), ticks, 'signer', { signer: signer(ADDR) });
+      expect({ ticks, region: 'global', ...g }).toMatchObject({ authenticated: false, hasSigner: false });
+      const { held } = install(async () => listFile());
+      const r = await race(new FabstirSDKCore(uk({ seedPhrase: BASE })), ticks, 'privatekey', { privateKey: PK });
+      expect({ ticks, region: 'uk', ...r }).toMatchObject({ authenticated: false, hasSigner: false });
+      expect(held.now).toBe(0);
+    }
+  });
+  test('review 10: the list\'s retries run while the sign-in\'s own steps take their time (a wallet prompt)', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let calls = 0;
+    const { fetched, held } = install(async () => { if (++calls === 1) throw new Error('down'); return listFile(); });
+    const sdk: any = new FabstirSDKCore(uk({ seedPhrase: BASE }));
+    vi.useFakeTimers();
+    try {
+      sdk.initializeManagers = () => new Promise<void>((r) => setTimeout(r, 6_000));   // the user takes 6 s
+      sdk.buildBridge = async () => {};
+      const signing = sdk.authenticate('privatekey', { privateKey: PK });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fetched).toHaveBeenCalledTimes(1);
+      expect(held.now).toBe(1);                        // held from the start of the sign-in
+      await vi.advanceTimersByTimeAsync(1_001);        // the 5 s retry, then the prompt answers
+      await signing;
+      expect(fetched).toHaveBeenCalledTimes(2);
+      expect(sdk.getRegionHostList().state).toBe('loaded');   // judged as it stands at the end, not by the first fetch
+      expect(held.now).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+  test('hostOnly and skipS5 regional SDKs load it too; two SDKs share one list and one fetch', async () => {
+    const { fetched, held } = install(async () => listFile());
+    const a: any = new FabstirSDKCore(uk({}, { hostOnly: true }));
+    const b: any = new FabstirSDKCore(uk({ seedPhrase: BASE }, { skipS5: true }));
+    await signIn(a);
+    await signIn(b);                          // within the reuse window of a's fetch
+    expect(fetched).toHaveBeenCalledTimes(1);
+    expect(held.now).toBe(2);
+    expect(b.getRegionHostList().state).toBe('loaded');
+    expect(a.regionPolicy().allows({ address: HOST, endpoint: HOST_URL })).toBe(true);
+  });
+  test('Global: no list, no fetch, no storage key, nothing held; the status says unrestricted', async () => {
+    const { fetched, held } = install(async () => listFile());
+    const fetchSpy = vi.fn(async () => new Response('{}'));
+    vi.stubGlobal('fetch', fetchSpy);
+    const g: any = new FabstirSDKCore(cfg());
+    expect(g.getRegionHostList()).toEqual({ region: 'global', state: 'unrestricted' });
+    await signIn(g, 'signer', { signer: signer(ADDR) });
+    expect(await g.refreshRegionHostList()).toEqual({ region: 'global', state: 'unrestricted' });
+    expect(fetched).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(held.ever).toBe(0);
+    expect(ls.map.has('fabstir-region-hosts:uk')).toBe(false);
+    expect(ls.getItem.mock.calls.some((c) => String(c[0]).startsWith('fabstir-region-hosts'))).toBe(false);
+    expect(g.regionPolicy().restricted).toBe(false);
+    expect(regionHostDirectory('global')).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+  test('the shared directory of a region is one object, built from the table', () => {
+    replaceRegionHostDirectory('uk', undefined);
+    const d = regionHostDirectory('uk')!;
+    expect(regionHostDirectory('uk')).toBe(d);
+    expect(d.region).toBe('uk');
+    expect((d as any).options.url).toBe(STORAGE_REGIONS.uk.hostList!.url);
+    expect((d as any).options.signer).toBe(STORAGE_REGIONS.uk.hostList!.signer);
+  });
+  test('public surface: the capability flag and the exports', async () => {
+    expect(SDK_CAPABILITIES.signedRegionHostList).toBe(true);
+    const index: any = await import('../../src/index');
+    expect(typeof index.parseSignedRegionHosts).toBe('function');
+    expect(typeof index.RegionHostListError).toBe('function');
+    expect('uk' in index.STORAGE_REGIONS && !('hosts' in index.STORAGE_REGIONS.uk)).toBe(true);
+  });
 });

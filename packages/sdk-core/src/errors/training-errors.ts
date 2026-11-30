@@ -32,6 +32,8 @@ export const TRAINING_CLIENT_ERROR_CODES = [
   'CONFIDENTIAL_HOST_NOT_ALLOWED',
   // The host is not on the storage region's list (or none is listed); refused before any session is funded (1.39.27)
   'REGION_HOST_NOT_ALLOWED',
+  // The storage region holds no usable signed host list; refused before any session is funded (detail.retryable) (1.39.37)
+  'REGION_HOST_LIST_UNAVAILABLE',
   // The session was settled on chain (detail.sdkReason 'SETTLED_ON_CHAIN'), or ended here: open a fresh one (1.39.21)
   'SESSION_NOT_ACTIVE',
   // Its on-chain status could not be read; nothing was sent; retry the same session (1.39.21)
@@ -131,7 +133,8 @@ export interface TrainingErrorDetail {
 }
 
 /** Trying again may succeed with no user action. */
-const RETRYABLE_CODES: readonly string[] = ['CAPACITY', 'SIDECAR_UNAVAILABLE', 'SESSION_STATUS_UNREADABLE'];
+const RETRYABLE_CODES: readonly string[] = ['CAPACITY', 'SIDECAR_UNAVAILABLE', 'SESSION_STATUS_UNREADABLE',
+  'REGION_HOST_LIST_UNAVAILABLE'];   // 1.39.37: nothing was sent; the region's list is fetched again by itself
 /** Re-hosting is FORBIDDEN, not merely futile: a held job must never reach another host (WP-S1). */
 const NEVER_REHOSTED: readonly string[] = [...MODERATION_HOLD_CODES];
 /** Terminal for THIS attempt, and re-shopping cannot help because the cause travels with the
@@ -178,7 +181,9 @@ const CLIENT_TERMINAL_REASONS: readonly string[] = [
 const CLIENT_FAULT_CODES: readonly string[] = ['POINTER_PERSIST_FAILED',
   // The 1.39.21 settled-session guard: about this session or the chain read, not the host; never buy another host's
   // session automatically for it.
-  'SESSION_NOT_ACTIVE', 'SESSION_STATUS_UNREADABLE'];
+  'SESSION_NOT_ACTIVE', 'SESSION_STATUS_UNREADABLE',
+  // The region holds no usable host list (1.39.37): every host is refused alike, so another host cannot help.
+  'REGION_HOST_LIST_UNAVAILABLE'];
 
 export class TrainingError extends Error {
   readonly code: TrainingErrorCode;

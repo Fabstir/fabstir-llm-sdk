@@ -6,7 +6,7 @@
  * Browser-compatible session management
  */
 
-import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, CheckpointQueryOptions, PromptOptions, TokenUsageInfo, ContextInfo } from '../types';
+import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, CheckpointQueryOptions, PromptOptions, TokenUsageInfo, ContextInfo, SessionInitInfo } from '../types';
 import type { SearchApiResponse } from '../types/web-search.types';
 import type { BlockchainRecoveredConversation } from '../utils/checkpoint-blockchain';
 import type { ImageGenerationOptions, ImageGenerationResult } from '../types/image-generation.types';
@@ -112,6 +112,12 @@ export interface ISessionManager {
    * Get the token usage info from the last completed prompt for a session.
    */
   getLastTokenUsage(sessionId: bigint): TokenUsageInfo | undefined;
+
+  /**
+   * What the host said at the session's last acked init (1.39.39): the messages it holds for the session
+   * (historyMessagesHeld; undefined = unknown) and when. Undefined before any init is acked.
+   */
+  getSessionInitInfo(sessionId: bigint | string): SessionInitInfo | undefined;
 
   /**
    * Get context window utilization info for a session.

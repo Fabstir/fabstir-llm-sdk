@@ -213,10 +213,16 @@ describe('closeUnsubmittedSession', () => {
 
   it('C7: a regional session with no listed host is refused before any socket', async () => {
     const mgr = await manager();
-    mgr.setRegionPolicy(new RegionPolicy('uk', STORAGE_REGIONS.uk.hosts));
+    mgr.setRegionPolicy(new RegionPolicy('uk', []));
     await expect(mgr.closeUnsubmittedSession(1145n)).rejects.toMatchObject({ code: 'REGION_HOST_NOT_ALLOWED' });
     expect(FakeWebSocket.instances).toHaveLength(0);
     expect(mgr.sessions.get(SID).status).toBe('active');
+    // 1.39.37: with no signed list held at all, the same before-any-socket refusal under the list's own code.
+    mgr.setRegionPolicy(new RegionPolicy('uk'));
+    await expect(mgr.closeUnsubmittedSession(1145n)).rejects.toMatchObject({ code: 'REGION_HOST_LIST_UNAVAILABLE' });
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(mgr.sessions.get(SID).status).toBe('active');
+    expect(mgr.jobsInFlight.has(SID)).toBe(false);
   });
 
   it('C8: public: on the class and advertised as a capability', () => {

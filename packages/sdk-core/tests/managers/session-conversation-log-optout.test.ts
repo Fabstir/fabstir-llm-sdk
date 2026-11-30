@@ -214,6 +214,8 @@ describe('SDK_CAPABILITIES (D22)', () => {
       s5AutoReconnect: true,
       closeUnsubmittedDeferred: true,
       imageInputSupport: true,
+      signedRegionHostList: true,
+      hostHistoryView: true,
     });
   });
 });

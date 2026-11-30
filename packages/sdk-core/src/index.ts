@@ -167,7 +167,11 @@ export {
   REGION_SEED_INFO_PREFIX
 } from './utils/s5-seed-derivation';
 export { STORAGE_REGIONS } from './config/storage-regions';
-export type { StorageRegion, StorageRegionEntry, RegionHost } from './config/storage-regions';
+export type { StorageRegion, StorageRegionEntry, RegionHost, RegionHostListSource } from './config/storage-regions';
+// The owner-signed region host list (1.39.37): its verifier (the signing tool uses it) and the status the SDK reports.
+export { parseSignedRegionHosts, RegionHostListError } from './config/region-host-list';
+export type { RegionHostList, RegionHostListFault } from './config/region-host-list';
+export type { RegionHostListStatus, RegionHostListUnavailable } from './utils/region-host-directory';
 
 // Export web search errors
 export { WebSearchError } from './errors/web-search-errors';
@@ -275,5 +279,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.36';
+export const VERSION = '1.39.39';
 export const SDK_TYPE = 'browser';

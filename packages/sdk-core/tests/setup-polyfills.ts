@@ -22,7 +22,19 @@ try {
     }
   });
   console.log('✓ Loaded environment variables from .env.test');
+  // The build-time constant the bundles get from scripts/esbuild-define.mjs (1.39.37): tests run the source.
+  (globalThis as any).__REGION_HOST_LIST_SIGNER_UK__ = process.env.REGION_HOST_LIST_SIGNER_UK;
 } catch (error) {
   console.warn('⚠️  Could not load .env.test:', error);
 }
 
+// Unit tests never fetch a region's signed host list from its real URL (1.39.37): the request is refused here, so a
+// regional sign-in in a test sees FETCH_FAILED unless the test installs its own directory or its own fetch. The live
+// tests (REGION_LIVE=1) fetch for real.
+if (process.env.REGION_LIVE !== '1' && typeof globalThis.fetch === 'function') {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((input: any, init?: any) =>
+    String(input?.url ?? input).includes('/region-hosts/')
+      ? Promise.reject(new Error('unit tests do not fetch the region host list'))
+      : realFetch(input, init)) as typeof fetch;
+}

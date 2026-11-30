@@ -34,7 +34,7 @@ import { getWebSearchCapabilitiesFromHost } from '../utils/host-web-search-capab
 import type { WebSearchCapabilities } from '../types/web-search.types';
 import { getImageGenerationCapabilitiesFromHost } from '../utils/host-image-generation-capabilities';
 import type { ImageGenerationCapabilities } from '../types/image-generation.types';
-import { RegionPolicy } from '../utils/region-policy';
+import { RegionPolicy, REGION_GATE_CODES } from '../utils/region-policy';
 import { readImageInputSupport, type ImageInputSupport } from '../utils/host-image-input';
 import { mapWithConcurrency, DISCOVERY_CONCURRENCY } from '../utils/concurrency';
 
@@ -598,6 +598,8 @@ export class HostManager {
     if (!this.initialized || !this.nodeRegistry) {
       throw new SDKError('HostManager not initialized', 'HOST_NOT_INITIALIZED');
     }
+    // A region with no usable host list: its own refusal, before any read — never "no hosts" (1.39.37).
+    if (opts.inRegion) this.regionPolicy.assertLoaded('discovery');
 
     try {
       // Validate model ID format
@@ -639,9 +641,11 @@ export class HostManager {
         hosts = priced.filter((h): h is HostInfo => h !== null);
       }
 
-      // In a storage region, only the hosts a session may use there (1.39.33 A4); Global keeps all.
-      return opts.inRegion ? this.regionPolicy.filter(hosts, this.regionTransform) : hosts;
+      // In a storage region, only the hosts a session may use there (1.39.33 A4); Global keeps all. The list is read
+      // again here: one that expired during the reads is its own refusal, never "no hosts" (1.39.37).
+      return opts.inRegion ? this.regionPolicy.filterLoaded('discovery', hosts, this.regionTransform) : hosts;
     } catch (error: any) {
+      if (REGION_GATE_CODES.has(error?.code)) throw error;
       throw new SDKError(`Failed to find hosts for model: ${error.message}`, 'DISCOVERY_ERROR', error);
     }
   }
@@ -659,6 +663,8 @@ export class HostManager {
     if (!this.initialized || !this.nodeRegistry) {
       throw new SDKError('HostManager not initialized', 'HOST_NOT_INITIALIZED');
     }
+    // A region with no usable host list: its own refusal, before any read — never "no hosts" (1.39.37).
+    if (opts.inRegion) this.regionPolicy.assertLoaded('discovery');
     try {
       for (const id of modelIds) {
         if (!this.modelManager.isValidModelId(id)) throw new InvalidModelIdError(id);
@@ -700,9 +706,10 @@ export class HostManager {
       }
       return new Map(modelIds.map((id) => {
         const hosts = byModel.get(id.toLowerCase())!;
-        return [id, opts.inRegion ? this.regionPolicy.filter(hosts, this.regionTransform) : hosts];
+        return [id, opts.inRegion ? this.regionPolicy.filterLoaded('discovery', hosts, this.regionTransform) : hosts];
       }));
     } catch (error: any) {
+      if (REGION_GATE_CODES.has(error?.code)) throw error;   // the list expired during the reads (1.39.37)
       throw new SDKError(`Failed to find hosts for models: ${error.message}`, 'DISCOVERY_ERROR', error);
     }
   }

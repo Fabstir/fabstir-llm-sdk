@@ -35,7 +35,7 @@ describe('the closed wire error set (capacity table + A.3/C.3)', () => {
     expect(TRAINING_WIRE_VISIBLE_CODES).not.toContain('ESTIMATE_MISMATCH');
     expect(TRAINING_WIRE_VISIBLE_CODES).not.toContain('LORA_NOT_STAGED');
     expect(TRAINING_WIRE_VISIBLE_CODES).not.toContain('SESSION_JOB_IN_FLIGHT');
-    expect(TRAINING_ERROR_CODES.length).toBe(22);   // + REGION_HOST_NOT_ALLOWED (1.39.27)
+    expect(TRAINING_ERROR_CODES.length).toBe(23);   // + REGION_HOST_NOT_ALLOWED (1.39.27), REGION_HOST_LIST_UNAVAILABLE (1.39.37)
   });
   it('EXCLUDES the two sidecar-internal codes (doc:112 TEMPLATE_BOUNDS, doc:123 SCAN_FAILURE)', () => {
     // Both are sidecar 4xx/no-verdict responses that MAP to a wire code; neither is one.
@@ -48,6 +48,7 @@ describe('the closed wire error set (capacity table + A.3/C.3)', () => {
       'SESSION_JOB_IN_FLIGHT',   // 1.39.14: the SDK's one-job-per-session refusal
       'CONFIDENTIAL_HOST_NOT_ALLOWED',   // 1.39.19
       'REGION_HOST_NOT_ALLOWED',   // 1.39.27: the storage region's host list
+      'REGION_HOST_LIST_UNAVAILABLE',   // 1.39.37: the region holds no usable signed host list
       'SESSION_NOT_ACTIVE', 'SESSION_STATUS_UNREADABLE',   // 1.39.21: the settled-session guard
     ]);
     expect([...TRAINING_SERVE_BACK_ERROR_CODES]).toEqual(['LORA_STAGING_FAILED', 'LORA_NOT_STAGED']);

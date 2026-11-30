@@ -1040,6 +1040,7 @@ interface PromptOptions {
   signal?: AbortSignal;
   onContextWarning?: (usage: TokenUsageInfo) => void;
   contextWarningThreshold?: number;  // default 0.8
+  onSessionInit?: (info: SessionInitInfo) => void;   // 1.39.39: before each chat prompt is sent (see getSessionInitInfo)
 }
 ```
 
@@ -1054,8 +1055,21 @@ interface TokenUsageInfo {
   contextWindowSize?: number;     // from node usage.context_window_size
   contextUtilization?: number;    // 0.0-1.0 ratio
   finishReason?: 'stop' | 'length' | 'cancelled';
+  historyMessagesHeld?: number;   // 1.39.39, node 8.67.6: messages the host held for the session when it built the prompt
+  historyMessagesUsed?: number;   // …and how many of them the model was given (always the most recent)
 }
 ```
+
+**What the host holds and what the model saw (1.39.39; node 8.67.6).** `historyMessagesHeld` and
+`historyMessagesUsed` come from the host's `stream_end` (`usage.history_messages_held` / `history_messages_used`). One
+message is one stored user turn or one stored reply, counted before the new turn is added.
+
+- **`undefined` means unknown, never 0.** An older host sends neither; a prompt the host answers without the stored
+  conversation sends neither. `0` held means the host holds nothing for the session (a new session, or the host
+  restarted): the model saw only what this prompt carried.
+- They are reported only as a valid pair (both non-negative integers, used ≤ held), or not at all.
+- `used < held`: the model did not see the start of the conversation. `used === held`: it saw all the host holds.
+- The REST route has no `stream_end` and reports neither.
 
 **Example:**
 ```typescript
@@ -1495,6 +1509,35 @@ if (usage) {
   console.log(`Context: ${Math.round((usage.contextUtilization ?? 0) * 100)}%`);
 }
 ```
+
+`getLastTokenUsage` is the last **completed** reply's usage. After a reply that was aborted, or that produced no
+usage, it still returns the earlier reply's values, `historyMessagesHeld` / `historyMessagesUsed` included. For a
+reply's own values use `onTokenUsage`.
+
+### getSessionInitInfo (1.39.39)
+
+What the host said when the session was last initialised with it (node 8.67.6 `session_init_ack`).
+
+```typescript
+getSessionInitInfo(sessionId: bigint | string): SessionInitInfo | undefined
+
+interface SessionInitInfo {
+  historyMessagesHeld?: number;   // messages the host holds for the session at that moment; undefined = unknown, never 0
+  at: number;                     // when the host's acknowledgement arrived (ms since the epoch)
+}
+```
+
+- Returns `undefined` when no initialisation has been acknowledged for the session in this SDK instance, and after
+  the session is ended.
+- The SDK initialises a session inside the prompt call, immediately before it sends the prompt; there is no separate
+  step. The value is in place before the prompt frame goes out, and `PromptOptions.onSessionInit` is called with it
+  before each chat prompt is sent. It cannot change the prompt already being sent.
+- Every initialisation replaces it, whichever call ran it (a prompt, a vector upload, an image, a job on its own
+  connection). One that reports no count leaves `historyMessagesHeld` undefined, not the earlier number.
+- On a host that keeps a connection's key there is one initialisation per connection, so the value can be old: read
+  `at`. The counts on each reply (`TokenUsageInfo`) are the current ones.
+- `onSessionInit` is not called on an unencrypted session, or when a prompt is routed to image generation;
+  `getSessionInitInfo` is right in every case.
 
 ### getContextInfo
 
@@ -3666,7 +3709,8 @@ interface ModelWithAvailability {
   array and objects, including `model` and `priceRange`, and a call made after a run settles reads afresh.
 - **Storage regions.** In a region (for example UK), `hostCount`, `priceRange` and `isAvailable` count only the hosts
   the region allows. A model that only an outside host serves shows as unavailable, rather than failing later at
-  session start. `getModelPriceRange` does the same. Global is unchanged.
+  session start. `getModelPriceRange` does the same. Global is unchanged. From 1.39.38, when the region holds no
+  usable host list the call rejects with `REGION_HOST_LIST_UNAVAILABLE` (retryable), never with "no models".
 - **RPC.** The SDK sends every chain read as its own JSON-RPC request, never as a batch. Rate-limited RPCs refuse or
   throttle a batch as a whole: the free Tenderly gateway refuses batches of 4 or more reads, and Alchemy throttled
   part of a burst of 110. A single request is accepted everywhere.
@@ -3807,7 +3851,8 @@ async findHostsForModel(modelId: string, opts?: { inRegion?: boolean }): Promise
 ```
 
 `opts.inRegion` (1.39.33): only the hosts the storage region allows. Global keeps all. Without the option, the result
-is as before. The hosts' reads now run in parallel, at most 8 at a time.
+is as before. The hosts' reads now run in parallel, at most 8 at a time. With `inRegion` in a region that holds no
+usable host list, it rejects with `REGION_HOST_LIST_UNAVAILABLE` before any read (1.39.38).
 
 ### getImageInputSupport (1.39.36)
 
@@ -4059,7 +4104,7 @@ bodies, S5 seed, cache and sealing key.
 | Storage, documents, vectors and RAG, session groups | Only the region's S5 portal and its one peer (`initialPeers` is exactly that peer). If it is unreachable, the call fails. |
 | Registration | Only through `s5Config.authApiUrl`. Both calls (`<authApiUrl>/register` and `/register-complete`) carry `region` (e.g. `"uk"`). The backend uses that region's portal and token, and refuses a region it has no token for. **From 1.39.28 the backend must echo it:** each successful reply carries the same `region` (`{ challenge, region }`, `{ authToken, region }`). A reply without it, or with another value, fails the sign-in with `STORAGE_REGION_REGISTRATION_REFUSED` (`details { region, call: 'register' \| 'register-complete', received }`) before the challenge is signed or the token used, so a backend not updated for regions never completes a registration. Global sends no `region` and reads none, as before. |
 | Refused at construction (`STORAGE_REGION_CONFIG_REFUSED`, `details.field`) | `s5Config.masterToken` (it would put a token in the client); an `s5Config.portalUrl` that is not the region's peer or portal URL; no `s5Config.authApiUrl` (unless `skipS5` or `hostOnly`). |
-| Jobs | Only a host on the region's list (`STORAGE_REGIONS.<region>.hosts`), reached at its listed origin. Unlisted hosts, another origin, and every job when the list is empty are refused with `REGION_HOST_NOT_ALLOWED` (`details { region, reason: 'NO_HOSTS' \| 'HOST_NOT_LISTED' \| 'ENDPOINT_NOT_LISTED', host, endpoint, job }`), before any probe, registration or funding. LTX, training and transcode raise it as their own `LtxError` / `TrainingError` (`consumed: false`) / `TranscodeError`. **The UK list is empty in 1.39.27: every UK job is refused.** |
+| Jobs | Only a host on the region's list, reached at its listed origin. Unlisted hosts, another origin, and every job when the list is empty are refused with `REGION_HOST_NOT_ALLOWED` (`details { region, reason: 'NO_HOSTS' \| 'HOST_NOT_LISTED' \| 'ENDPOINT_NOT_LISTED', host, endpoint, job }`), before any probe, registration or funding. LTX, training and transcode raise it as their own `LtxError` / `TrainingError` (`consumed: false`) / `TranscodeError`. **From 1.39.38 the list is not in the SDK:** it is an owner-signed file fetched at run time, and with no usable list every job is refused with `REGION_HOST_LIST_UNAVAILABLE`. See [The region's host list](#the-regions-host-list-sdk-core-13938). |
 | Web search | `webSearch()`, `searchDirect()`, a prompt's `webSearch: true` and a session or delegated `webSearch.forceEnabled` are refused with `WEB_SEARCH_REFUSED_IN_REGION`, before any contact with the host. The SDK's own search-intent detection is off, `getWebSearchCapabilities` reports no search, and WebSocket frames and REST bodies carry `web_search: false`. **Pending node-side:** nodes up to today also start a search when the prompt text looks like it needs one, whatever `web_search` says; a regional host must run without a search provider until the node honours an explicit `false`. |
 
 Refused at construction, whatever else is configured: `'eu'` (`STORAGE_REGION_UNAVAILABLE`) and any value that is not
@@ -4067,11 +4112,113 @@ a region (`STORAGE_REGION_INVALID`). `authenticate()` rejects with these region 
 `AUTH_FAILED`. Transcode probes (`isTranscodingAvailable`, `isTrustlessAvailable`, `sizeTranscodeSession` with a
 `hostUrl`) refuse as `TranscodeError`.
 
-The table ships with the release (`STORAGE_REGIONS`, exported); it is never fetched at run time. SDK methods that take a
+The portals and peers ship with the release (`STORAGE_REGIONS`, exported). The host list does not (1.39.38): the
+table names only where a region's signed list is fetched and whose signature it must carry. SDK methods that take a
 host URL (`postSessionAuth`, `generateImageHttpRequest`, the TranscodeManager and ClientManager probes, the HostManager
 probes) follow the region too. Exported free functions and classes that take a URL and hold no SDK (`HostAdapter`,
 `X402HostClient`, `generateImageHttp`, the `fetch*` utilities, `WebSocketClient`) are your own calls; no region applies
 to them.
+
+### The region's host list (sdk-core 1.39.38)
+
+(Built as 1.39.37, which was not released; 1.39.38 is the first release with it.)
+
+A region's hosts are no longer built into the SDK. The project owner signs a small file; the SDK fetches it and checks
+the signature. Adding or removing a host is a new signed file: no SDK release and no redeploy of your app. Global has
+no list and does none of this.
+
+**What the SDK does**
+
+- At a regional sign-in it fetches the file from the fixed URL in `STORAGE_REGIONS.<region>.hostList.url`, unless it
+  fetched it successfully within the last 60 s. The file is served by the region's own storage portal (UK:
+  `https://s5-uk.platformlessai.ai/region-hosts/uk.json`, from 1.39.38), so a regional session contacts no origin
+  for it that it does not already use, and your CSP needs nothing new. The request is a plain `GET` with no
+  credentials, headers or body.
+- `authenticate()` waits for the fetch (at most 10 s) but does not fail on it. With no usable list, sign-in succeeds,
+  storage works, and every job is refused until a list loads.
+- From the start of a sign-in until sign-out, it fetches again every 15 minutes, and no later than the held list's
+  expiry. While it holds no usable list, it retries after 5, 15, 30 and 60 s, then every 60 s. All SDKs of one region
+  in a page or process share one list and one timer.
+- A list is used only if it carries the owner's signature, names this region, has not expired, is not dated more
+  than a day ahead, and is not older than a list this client has already seen. Expiry and dates are judged by the
+  device's clock. The signing address is built into the SDK; it cannot be configured.
+- In a browser the last verified file is kept in `localStorage` under `fabstir-region-hosts:<region>`. It is public
+  data. It is read and verified again at every fetch, so tabs share the newest list any of them has seen.
+- The list is read at every check. A host removed from it, or a list that expires, takes effect on the **next**
+  request of an open session: the prompt is refused, a response already streaming is not cut, and `endSession`
+  still works. `closeUnsubmittedSession` is refused like any other host contact; close such a session on-chain. A
+  dropped socket is not reconnected to a host that is no longer allowed.
+- The same holds inside one call: if the list changes between a call's first check and a later step, the call ends
+  with the region's own code (never `SESSION_START_ERROR`, never a silent fallback), and nothing more is sent. A
+  transcode refusal of this kind carries `details.orphanedSessions` when an earlier host was already funded.
+- A transcode whose result is being recovered after a dropped connection waits while the list is unavailable (the job
+  is still running on the host); it ends only if the host itself has left the list.
+
+**Status and refresh**
+
+```typescript
+sdk.getRegionHostList();
+// { region: 'global', state: 'unrestricted' }
+// { region: 'uk', state: 'loaded', hosts: [{ address, apiOrigin }], issuedAt, expiresAt }     // unix seconds
+// { region: 'uk', state: 'unavailable', reason: 'NOT_LOADED' | 'FETCH_FAILED' | 'INVALID' | 'EXPIRED', detail? }
+
+await sdk.refreshRegionHostList();   // fetch now; resolves the same status; never rejects
+```
+
+`STORAGE_REGIONS.uk.hosts` no longer exists. Use `getRegionHostList()` to show a region's hosts.
+
+**`REGION_HOST_LIST_UNAVAILABLE`**
+
+Raised wherever `REGION_HOST_NOT_ALLOWED` is raised, before any contact, when the region holds no usable list.
+`details { region, reason, detail?, host?, endpoint?, job, retryable: true }`. It is the one region code that is
+retryable: the same call can succeed once a list loads, with no change by you. Offer a retry, or call
+`refreshRegionHostList()` first.
+
+| `reason` | Meaning |
+|---|---|
+| `NOT_LOADED` | No fetch has finished yet. |
+| `FETCH_FAILED` | The file could not be fetched (`detail`: the HTTP status or network error). |
+| `INVALID` | A file arrived but did not verify (`detail`: wrong signature, region or format, a list valid for more than 90 days, or one dated more than a day ahead). |
+| `EXPIRED` | The newest list this client has seen has expired. An older one is never used in its place. |
+
+LTX, training and transcode raise it as their own `LtxError` / `TrainingError` (`consumed: false`) / `TranscodeError`.
+`TranscodeError.isRetryable` and `TrainingError.isRetryable` are true for it; `TrainingError.isReshoppable` is false
+(another host cannot help).
+`getAvailableModelsWithHosts`, `getModelPriceRange` and `findHostsForModel(s)` with `inRegion` reject with it, not
+with an empty result. `REGION_HOST_NOT_ALLOWED` keeps its meaning: a list is held, and this host is not on it.
+
+**The file**
+
+```json
+{ "payload": "{\"type\":\"fabstir-region-hosts\",\"version\":1,\"region\":\"uk\",\"issuedAt\":1800000000,\"expiresAt\":1802592000,\"hosts\":[{\"address\":\"0x…\",\"apiOrigin\":\"https://uk-host.example\"}]}",
+  "signature": "0x…" }
+```
+
+The signature is an EIP-191 `personal_sign` over the `payload` string exactly as it arrives; the SDK checks it before
+it parses anything, so there is no canonical form. The payload must have exactly those six keys. Each host is exactly
+`{ address, apiOrigin }`: a checksummed address and an `https` origin with no path. Times are unix seconds. A list
+may be valid for at most 90 days (the owner signs for 30). `hosts: []` is valid and closes the region.
+`parseSignedRegionHosts(fileText, { region, signer })` is exported and throws `RegionHostListError` (`fault`).
+
+**Signing a list (project owner)** — from `packages/sdk-core`, after a build:
+
+```bash
+node scripts/sign-region-hosts.mjs new-key signer-keystore.json          # once: prints the address for .env.test
+node scripts/sign-region-hosts.mjs sign hosts.json --keystore signer-keystore.json   # writes uk.json to upload
+node scripts/sign-region-hosts.mjs verify https://s5-uk.platformlessai.ai/region-hosts/uk.json --min-days 7
+```
+
+`sign` checks every host on-chain (active, and registered at exactly its listed origin) and this machine's clock
+against the chain's, refuses a list not newer than the published one, and writes only a file the SDK's own verifier
+accepts. It refuses to run if the address in `.env.test` is not the one the built SDK carries. The key comes from a
+keystore file or the `REGION_SIGNER_KEY` variable of the process environment, never from the command line. `--prepare`, then `--payload` with
+`--signature`, signs in two steps with a key that never touches the machine. `verify` judges a file exactly as an SDK will (it fails a list dated more than a day ahead, for example), and
+`verify --min-days N` exits 1 when fewer than N days are left: run it on a schedule, because an expired list stops
+every job in the region.
+
+**Building sdk-core** needs `REGION_HOST_LIST_SIGNER_UK` (the signing address) in `.env.test` or the environment.
+Without it the build stops; `pnpm pack` also refuses a bundle that does not carry it. The host-cli Docker image takes
+it as `--build-arg REGION_HOST_LIST_SIGNER_UK=<address>`.
 
 ### Identity in a region
 

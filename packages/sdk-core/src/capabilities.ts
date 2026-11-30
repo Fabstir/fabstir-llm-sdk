@@ -165,4 +165,10 @@ export const SDK_CAPABILITIES = Object.freeze({
   closeUnsubmittedDeferred: true,
   /** HostManager.getImageInputSupport, the SDK's refusal of images to a host without vision, and the host's image refusals as typed errors (1.39.36). */
   imageInputSupport: true,
+  /** A region's hosts come from an owner-signed list fetched at run time, not from the release: getRegionHostList,
+   *  refreshRegionHostList, REGION_HOST_LIST_UNAVAILABLE; STORAGE_REGIONS.uk.hosts is gone (1.39.37). */
+  signedRegionHostList: true,
+  /** What the host holds and what the model saw: TokenUsageInfo.historyMessagesHeld / historyMessagesUsed,
+   *  getSessionInitInfo, PromptOptions.onSessionInit; a missing count is undefined, never 0 (1.39.39; node 8.67.6). */
+  hostHistoryView: true,
 } as const);

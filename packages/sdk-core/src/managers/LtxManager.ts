@@ -257,6 +257,11 @@ export class LtxManager {
       ...durationField,
       encryption: true,
       conversationLog: false, // a render has no chat log — and no post-funding S5 write to fail
+    }).catch((err: any) => {
+      // A host-gate refusal raised inside the session start (the region's list changed since the check above) is an
+      // LtxError too, under its own code: nothing was funded (1.39.37).
+      if (!HOST_GATE_CODES.has(err?.code)) throw err;
+      throw new LtxError(err.message, err.code, { ...err.details });
     });
     return { ...ids, entry, duration };
   }
@@ -323,6 +328,7 @@ export class LtxManager {
       });
     } catch (err: any) {
       if (err?.code === 'SESSION_JOB_IN_FLIGHT') throw LtxManager.jobInFlight(err, existing);
+      if (HOST_GATE_CODES.has(err?.code)) throw new LtxError(err.message, err.code, { ...err.details, ...existing });   // 1.39.37
       throw err;
     }
     return { sessionId: existing.sessionId, jobId: existing.jobId, entry };

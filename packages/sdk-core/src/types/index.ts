@@ -230,6 +230,11 @@ export interface PromptOptions {
   contextWarningThreshold?: number;
   /** Called when pre-prompt host health check detects degraded/unhealthy host */
   onHostHealthWarning?: (health: HostHealthInfo) => void;
+  /** Called before each chat prompt frame is sent, with what the host said at the session's latest acked init
+   *  (1.39.39): how many messages it held then, and when (`at`). The init may be this call's or an earlier one's. Not
+   *  called while no init has been acked, on an unencrypted session, or when the prompt is routed to image generation;
+   *  `getSessionInitInfo()` has the same value at any time. It cannot change the prompt being sent. */
+  onSessionInit?: (info: SessionInitInfo) => void;
   /** Called when host reports proof/checkpoint status after inference */
   onSessionStatus?: (status: SessionStatusInfo) => void;
 }
@@ -253,6 +258,22 @@ export interface TokenUsageInfo {
   contextUtilization?: number;
   /** Why generation stopped: "stop" (natural), "length" (max_tokens hit), "cancelled" */
   finishReason?: 'stop' | 'length' | 'cancelled';
+  /** Messages the host had stored for the session when it built this prompt, before the new turn (node 8.67.6
+   *  usage.history_messages_held; one message = one user turn or one reply). 0 = the host held nothing. `undefined` =
+   *  unknown (an older node, or a prompt answered without the stored conversation): never treat it as 0. */
+  historyMessagesHeld?: number;
+  /** How many of those were in the model's input: always the most recent ones. Fewer than held = the model did not see
+   *  the start of the conversation. Reported together with historyMessagesHeld or not at all. */
+  historyMessagesUsed?: number;
+}
+
+/** What the host said when a session was initialised on a connection (session_init_ack; 1.39.39). */
+export interface SessionInitInfo {
+  /** Messages the host holds for the session at that moment (node 8.67.6). 0 = nothing: a new session, or the host
+   *  restarted. `undefined` = unknown (an older node): never treat it as 0. */
+  historyMessagesHeld?: number;
+  /** When the ack arrived (ms since the epoch). */
+  at: number;
 }
 
 export interface ContextInfo {

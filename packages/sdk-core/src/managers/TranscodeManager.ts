@@ -21,7 +21,8 @@ import type {
   TranscodeOrphanedSession,
 } from '../types/transcode.types';
 import type { IHostSelectionService } from '../interfaces/IHostSelectionService';
-import { TranscodeError } from '../errors/transcode-errors';
+import { TranscodeError, type TranscodeErrorCode } from '../errors/transcode-errors';
+import { REGION_GATE_CODES } from '../utils/region-policy';
 import { fetchTranscodeCapacity } from '../utils/transcode-capacity';
 import { HostSelectionMode } from '../types/settings.types';
 import { computeTranscodeModelId, estimateTranscodeUnits, billingUnitsToTokens, tokensToUsdc, transcodeSessionDuration, isEncryptedTranscode, isCapabilityCid, TRANSCODE_MAX_RELEASABLE_RATE_SECONDS } from '../utils/transcode-utils';
@@ -94,8 +95,8 @@ export class TranscodeManager implements ITranscodeManager {
     try {
       region?.assertOpen('transcode');
     } catch (e: any) {
-      if (e?.code !== 'REGION_HOST_NOT_ALLOWED') throw e;   // only the region's refusal is relabelled
-      throw new TranscodeError(e.message, 'REGION_HOST_NOT_ALLOWED', undefined, e.details);
+      if (!REGION_GATE_CODES.has(e?.code)) throw e;   // only the region's refusals are relabelled, each under its own code
+      throw new TranscodeError(e.message, e.code, undefined, e.details);
     }
     // The host running an encrypted job sees its keys: only allowlisted hosts are considered, and none configured refuses
     // (1.39.18 K5). SessionManager.submitTranscode enforces it again for every path; this keeps a refused host unfunded.
@@ -146,8 +147,9 @@ export class TranscodeManager implements ITranscodeManager {
       // Outside the region: never probed, never funded (1.39.27).
       const candidates = region ? confidential.filter(({ host }) => region.allows({ address: host.address, endpoint: host.apiUrl })) : confidential;
       if (region?.restricted && candidates.length === 0 && confidential.length > 0) {
-        throw new TranscodeError(`No host on storage region '${region.region}'s list serves this model`, 'REGION_HOST_NOT_ALLOWED', undefined,
-          { region: region.region, reason: 'HOST_NOT_LISTED', job: 'transcode', retryable: false });
+        const none = region.noneListed('transcode', "no host on this region's list serves this model");   // or: no usable list (1.39.37)
+        // In a later round sessions may already be funded: they travel with this refusal as with every other outcome.
+        throw withOrphanedSessions(new TranscodeError(none.message, none.code as TranscodeErrorCode, undefined, none.details), orphaned, '');
       }
       if (allowed && candidates.length === 0) {
         throw new TranscodeError('No host on confidentialHosts serves this model', 'CONFIDENTIAL_HOST_NOT_ALLOWED', undefined,
@@ -157,6 +159,15 @@ export class TranscodeManager implements ITranscodeManager {
       let attempts = 0;
       for (const { host } of candidates) {
         if (attempts >= maxRetries) break;
+        // The region's list is read again before each candidate is contacted (1.39.37): it can change or expire while an
+        // earlier one is tried. A host no longer listed is passed over; with no usable list the job is refused.
+        try {
+          region?.assertHost({ address: host.address, endpoint: host.apiUrl, job: 'transcode' });
+        } catch (e: any) {
+          if (e?.code === 'REGION_HOST_NOT_ALLOWED') { skippedOther++; continue; }
+          if (!REGION_GATE_CODES.has(e?.code)) throw e;
+          throw withOrphanedSessions(new TranscodeError(e.message, e.code, undefined, e.details), orphaned, host.address);
+        }
         if (needsUncappedFinalWait && !(await this.hasFeatureFlag(host.apiUrl, 'transcode-final-wait-uncapped'))) {
           console.log(`[TranscodeManager] Skipping ${host.address}: its final claim cannot wait long enough for this source`);
           skippedForFinalWait++;
@@ -219,7 +230,12 @@ export class TranscodeManager implements ITranscodeManager {
             skippedOther++;
             continue;
           }
-          throw withOrphanedSessions(err, orphaned, host.address);
+          // A region refusal raised inside the session start or the submit (the list changed since the check above)
+          // is this manager's error type too, under its own code (1.39.37).
+          const coded = err as { code?: string; message?: string; details?: unknown };
+          const relayed = !(err instanceof TranscodeError) && REGION_GATE_CODES.has(coded?.code as string)
+            ? new TranscodeError(String(coded.message), coded.code as TranscodeErrorCode, host.address, coded.details) : err;
+          throw withOrphanedSessions(relayed, orphaned, host.address);
         }
       }
     }
@@ -245,8 +261,8 @@ export class TranscodeManager implements ITranscodeManager {
     try {
       this.sessionManager.assertRegionHost?.({ address: params.hostAddress, job: 'transcode' });
     } catch (e: any) {
-      if (e?.code !== 'REGION_HOST_NOT_ALLOWED') throw e;   // only the region's refusal is relabelled
-      throw new TranscodeError(e.message, 'REGION_HOST_NOT_ALLOWED', undefined, e.details);
+      if (!REGION_GATE_CODES.has(e?.code)) throw e;   // only the region's refusals are relabelled, each under its own code
+      throw new TranscodeError(e.message, e.code, undefined, e.details);
     }
     const modelId = computeTranscodeModelId(params.mediaFormats);
 
@@ -487,8 +503,8 @@ export class TranscodeManager implements ITranscodeManager {
       // Through the SessionManager, so its endpoint transform is accepted too (1.39.27: refused, not "false")
       this.sessionManager.assertRegionHost?.({ endpoint: hostUrl, job: 'probe' });
     } catch (e: any) {
-      if (e?.code !== 'REGION_HOST_NOT_ALLOWED') throw e;   // only the region's refusal is relabelled
-      throw new TranscodeError(e.message, 'REGION_HOST_NOT_ALLOWED', undefined, e.details);
+      if (!REGION_GATE_CODES.has(e?.code)) throw e;   // only the region's refusals are relabelled, each under its own code
+      throw new TranscodeError(e.message, e.code, undefined, e.details);
     }
     try {
       const res = await fetch(`${hostUrl}/v1/version`);

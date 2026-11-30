@@ -6,8 +6,9 @@
  * S5 portal and all of its jobs on that region's hosts, with no fallback to another region, ever. Regional portals do
  * not peer with the Global one or with each other, so a file stored in a region can only be fetched there.
  *
- * The table is SDK configuration, versioned with the release and never fetched at run time.
- * Plan: docs/development/IMPLEMENTATION-STORAGE-REGION.md (R1, R10).
+ * The portals and peers are SDK configuration, versioned with the release. A region's host list is not (1.39.37): the
+ * table names where the owner-signed list is fetched and whose signature it must carry (config/region-host-list.ts).
+ * Plans: docs/development/IMPLEMENTATION-STORAGE-REGION.md (R1, R10), IMPLEMENTATION-SIGNED-HOST-LIST.md (H5).
  */
 
 import { SDKError } from '../types';
@@ -22,6 +23,17 @@ export interface RegionHost {
   readonly apiOrigin: string;
 }
 
+/** Where a region's owner-signed host list is fetched, and the address whose signature it must carry. */
+export interface RegionHostListSource {
+  readonly url: string;
+  /** Set when the SDK is built (never written in source); undefined in an unbuilt copy, where no list can verify. */
+  readonly signer: string | undefined;
+}
+
+/** The UK list's signing address: a build-time constant (scripts/esbuild-define.mjs, from REGION_HOST_LIST_SIGNER_UK). */
+declare const __REGION_HOST_LIST_SIGNER_UK__: string | undefined;
+const UK_HOST_LIST_SIGNER = typeof __REGION_HOST_LIST_SIGNER_UK__ === 'string' ? __REGION_HOST_LIST_SIGNER_UK__ : undefined;
+
 export interface StorageRegionEntry {
   /** The region's S5 portal (HTTP API: registration, uploads). */
   readonly portalUrl: string;
@@ -29,12 +41,14 @@ export interface StorageRegionEntry {
   readonly portalHost: string;
   /** The region's one S5 peer (`initialPeers`). */
   readonly peer: string;
-  /** The hosts its jobs may go to. `null` = unrestricted (Global, as before); `[]` = every job refused. */
-  readonly hosts: readonly RegionHost[] | null;
+  /** Global only: `null`, hosts unrestricted, as before. A region has `hostList` instead; no host is built in. */
+  readonly hosts?: null;
+  /** A region's signed host list (1.39.37). Global has none. */
+  readonly hostList?: RegionHostListSource;
 }
 
 const entry = (e: StorageRegionEntry): StorageRegionEntry =>
-  Object.freeze({ ...e, hosts: e.hosts === null ? null : Object.freeze(e.hosts.map((h) => Object.freeze({ ...h }))) });
+  Object.freeze({ ...e, ...(e.hostList ? { hostList: Object.freeze({ ...e.hostList }) } : {}) });
 
 export const STORAGE_REGIONS: Readonly<Record<BuiltStorageRegion, StorageRegionEntry>> = Object.freeze({
   global: entry({
@@ -47,11 +61,9 @@ export const STORAGE_REGIONS: Readonly<Record<BuiltStorageRegion, StorageRegionE
     portalUrl: 'https://s5-uk.platformlessai.ai',
     portalHost: 's5-uk.platformlessai.ai',
     peer: 'wss://z2DXG8VjbxzY23kt6nJuYPriFEjQKHXJSpnWGSc7SPCgwvc@s5-uk.platformlessai.ai/s5/p2p',
-    // The owner's choice (1.39.32). Not a contract address: a host's wallet, checked against the NodeRegistry (active,
-    // apiUrl = this origin) and against .env.test TEST_HOST_2_* by tests/region/region-uk-hosts.test.ts.
-    hosts: [
-      { address: '0x20f2A5FCDf271A5E6b04383C2915Ea980a50948c', apiOrigin: 'https://host2.fabstir.net' }, // host2
-    ],
+    // No host is built in (1.39.37): the UK list is the owner-signed file at this URL, verified against this signer.
+    // Served by the region's own portal (1.39.38), so a UK session contacts no origin but its portal and the chain.
+    hostList: { url: 'https://s5-uk.platformlessai.ai/region-hosts/uk.json', signer: UK_HOST_LIST_SIGNER },
   }),
 });
 
