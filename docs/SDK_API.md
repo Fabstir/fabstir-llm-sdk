@@ -1032,6 +1032,15 @@ async sendPromptStreaming(
 interface PromptOptions {
   images?: ImageAttachment[];
   thinking?: ThinkingMode;
+  temperature?: number;              // default 0.7
+  maxTokens?: number | null;         // 1.39.40: omitted → 32768 (LLM_MAX_TOKENS overrides; was 4000); null → no max_tokens sent,
+                                     // the node's own default (4000 before node 8.67.7, the remaining context from it).
+                                     // null: encrypted sessions on sendPromptStreaming only; REST and unencrypted
+                                     // prompts refuse it (MAX_TOKENS_REQUIRED).
+  seed?: number;                     // 1.39.42: sampling seed, a whole number 0..4294967294 (else INVALID_PARAMETER before
+                                     // contact). Absent: the node draws a random one. Node 8.67.11+ reads it.
+  imageIntent?: boolean;             // 1.39.41: false = never route this prompt to image generation by its text
+                                     // (default: checked, as before; a prompt starting "Render …"/"Draw …" goes to generateImage)
   onTokenUsage?: (usage: TokenUsageInfo) => void;
   onImageGenerated?: (result: ImageGenerationResult) => void;
   rawQuery?: string;

@@ -208,8 +208,16 @@ export interface PromptOptions {
   thinking?: ThinkingMode;
   /** Sampling temperature (0.0–2.0). Higher = more random. Omit for SDK default (0.7). Node validates the range. */
   temperature?: number;
-  /** Maximum tokens to generate for this prompt. Omit for SDK default (LLM_MAX_TOKENS). */
-  maxTokens?: number;
+  /** Maximum tokens to generate for this prompt. Omit for the SDK default (LLM_MAX_TOKENS, 32768 unless set in the
+   *  environment; 4000 before 1.39.40). `null` = send no limit: the node's own default applies (4000 before node
+   *  8.67.7, the remaining context from it). Encrypted sessions on sendPromptStreaming only: REST and unencrypted
+   *  prompts refuse null (MAX_TOKENS_REQUIRED). */
+  maxTokens?: number | null;
+  /** The sampling seed: a whole number 0..4294967294 (MAX_PROMPT_SEED; else INVALID_PARAMETER before contact). Absent: the
+   *  node draws a random one. Node 8.67.11+ reads it; older nodes ignore it (1.39.42). */
+  seed?: number;
+  /** false: never route this prompt to image generation by its text (1.39.41). Default: the text is checked, as before. */
+  imageIntent?: boolean;
   /** Called once when token usage info is available (on stream_end or response completion) */
   onTokenUsage?: (usage: TokenUsageInfo) => void;
   /** Called when image generation intent is auto-detected and image is generated */

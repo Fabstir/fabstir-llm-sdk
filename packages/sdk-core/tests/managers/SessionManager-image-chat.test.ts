@@ -14,6 +14,7 @@ import type { ISessionManager } from '../../src/interfaces/ISessionManager';
 import type { PromptOptions, ImageAttachment } from '../../src/types/index';
 import { validateImageAttachments } from '../../src/utils/image-validation';
 import { SessionManager } from '../../src/managers/SessionManager';
+import { LLM_MAX_TOKENS } from '../../src/config/llm-config';
 
 // ============= Sub-phase 1.1: Image Types =============
 
@@ -249,7 +250,7 @@ describe('Sub-phase 2.1-2.3: Encrypted Payload & Image Wiring', () => {
     const parsed = JSON.parse(capturedEncryptedMessage!);
     expect(parsed.prompt).toBe('Test prompt');
     expect(parsed.model).toBe('CohereForAI/TinyVicuna-1B-32k-GGUF:tiny-vicuna-1b.q4_k_m.gguf');
-    expect(parsed.max_tokens).toBe(4000);
+    expect(parsed.max_tokens).toBe(LLM_MAX_TOKENS); // the SDK default (32768 from 1.39.40; .env.test may set it)
     expect(parsed.temperature).toBe(0.7);
     expect(parsed.stream).toBe(true);
   });

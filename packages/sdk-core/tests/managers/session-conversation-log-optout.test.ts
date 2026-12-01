@@ -216,6 +216,9 @@ describe('SDK_CAPABILITIES (D22)', () => {
       imageInputSupport: true,
       signedRegionHostList: true,
       hostHistoryView: true,
+      maxTokensNoLimit: true,
+      promptImageIntentOptOut: true,
+      promptSeed: true,
     });
   });
 });

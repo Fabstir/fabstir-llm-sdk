@@ -171,4 +171,12 @@ export const SDK_CAPABILITIES = Object.freeze({
   /** What the host holds and what the model saw: TokenUsageInfo.historyMessagesHeld / historyMessagesUsed,
    *  getSessionInitInfo, PromptOptions.onSessionInit; a missing count is undefined, never 0 (1.39.39; node 8.67.6). */
   hostHistoryView: true,
+  /** PromptOptions.maxTokens: null sends no max_tokens (the node's own default); a caller giving no limit now gets
+   *  32768, not 4000 (LLM_MAX_TOKENS); null is for encrypted sessions on sendPromptStreaming: REST and unencrypted
+   *  prompts refuse it with MAX_TOKENS_REQUIRED (1.39.40). */
+  maxTokensNoLimit: true,
+  /** PromptOptions.imageIntent: false keeps a prompt from being routed to image generation by its text (1.39.41). */
+  promptImageIntentOptOut: true,
+  /** PromptOptions.seed, sent as "seed" on every chat path; an invalid one refused before contact (1.39.42; node 8.67.11). */
+  promptSeed: true,
 } as const);

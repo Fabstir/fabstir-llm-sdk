@@ -3,6 +3,8 @@
 // responses) return 402 with the authorize URL. /v1/models and /v1/delegate/* are
 // not gated. The daemon binds 127.0.0.1 by default; 0.0.0.0 needs explicit confirm.
 
+import { failureBody, logFailure } from './errors';
+
 export interface AuthGate {
   /** Live authorization read (delegate authorized + remaining USDC allowance). */
   check: () => Promise<{ authorized: boolean; allowanceRemaining: bigint }>;
@@ -18,8 +20,11 @@ export function makeAuthGate(gate: AuthGate) {
     try {
       ({ authorized, allowanceRemaining } = await gate.check());
     } catch (err: any) {
-      // Live authorization read failed (e.g. RPC) — fail closed, don't hang.
-      res.status(503).json({ error: { message: `Authorization check failed: ${err?.message || 'unavailable'}`, type: 'server_error' } });
+      // Live authorization read failed (e.g. RPC) — fail closed, don't hang. The cause is redacted (an RPC URL can hold
+      // a key, and the client may be a sandbox that must hold no secret) and logged (0.9.2 review).
+      logFailure('auth gate', _req?.body?.model, err);
+      const body = failureBody(err);
+      res.status(503).json({ error: { ...body, message: `Authorization check failed: ${body.message}` } });
       return;
     }
     if (!authorized || allowanceRemaining <= 0n) {

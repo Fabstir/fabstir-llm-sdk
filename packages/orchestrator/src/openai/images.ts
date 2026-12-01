@@ -3,6 +3,9 @@
 import type { SessionPool } from '../core/SessionPool';
 import type { OpenAIImageRequest } from './types';
 import { sendOpenAIError } from './chat-completions';
+import { resolveModel, ModelAliases } from './model-alias';
+import { failureBody, logFailure, redactUrls } from './errors';
+import { imageCountProblem, modelProblem } from './validate';
 
 const SIZE_MAP: Record<string, string> = {
   '256x256': '256x256', '512x512': '512x512', '1024x1024': '1024x1024',
@@ -16,6 +19,8 @@ export interface ImagesConfig {
   paymentToken?: string;
   /** Model used to acquire an image session when the request omits `model`. */
   imageModel?: string;
+  /** `deep` / `fast` → the configured full ids (0.9.0 A1). */
+  aliases?: ModelAliases;
 }
 
 export class ImagesHandler {
@@ -29,11 +34,13 @@ export class ImagesHandler {
     if (body.prompt.length > 2000) {
       return sendOpenAIError(res, 400, 'invalid_request_error', 'Prompt must be 2000 characters or fewer');
     }
-    const model = body.model || this.deps.config.imageModel;
+    const model = resolveModel(body.model || this.deps.config.imageModel, this.deps.config.aliases);
     if (!model) {
       return sendOpenAIError(res, 400, 'invalid_request_error', 'Missing required field: model');
     }
 
+    const countProblem = modelProblem(body.model) ?? imageCountProblem(body.n);
+    if (countProblem) return sendOpenAIError(res, 400, 'invalid_request_error', countProblem);
     const n = body.n || 1;
     const size = SIZE_MAP[body.size || '1024x1024'] || '1024x1024';
     const steps = QUALITY_STEPS[body.quality || 'standard'] || 4;
@@ -43,7 +50,16 @@ export class ImagesHandler {
       depositAmount: this.deps.config.depositAmount,
       paymentToken: this.deps.config.paymentToken,
     });
-    let { adapter, session } = await acquire();
+    let adapter: Awaited<ReturnType<typeof acquire>>['adapter'];
+    let session: Awaited<ReturnType<typeof acquire>>['session'];
+    try {
+      ({ adapter, session } = await acquire());
+    } catch (err: any) {
+      // Before 0.9.2 this escaped the handler and the request never got an answer.
+      logFailure('images', model, err);
+      res.status(500).json({ error: failureBody(err) });
+      return;
+    }
     let holding = true; // guards against double-release if a re-acquire throws
     try {
       const data: any[] = [];
@@ -58,7 +74,7 @@ export class ImagesHandler {
             || msg.includes('SESSION_NOT_FOUND') || msg.includes('SESSION_NOT_ACTIVE');
           if (!isSessionErr || i > 0) throw genErr;
           // Warm session expired — reset (release stale, re-acquire fresh) and retry once.
-          await this.deps.pool.release(adapter, session);
+          await this.deps.pool.release(adapter, session, { retire: true }); // expired: never back into the cache
           holding = false; // released; don't let finally re-release if acquire throws
           ({ adapter, session } = await acquire());
           holding = true;
@@ -68,11 +84,13 @@ export class ImagesHandler {
       }
       res.status(200).json({ created: Math.floor(Date.now() / 1000), data });
     } catch (err: any) {
+      logFailure('images', model, err);
       const code = err?.code || '';
-      if (code === 'PROMPT_BLOCKED') res.status(400).json({ error: { message: err.message, type: 'invalid_request_error', code: 'content_policy_violation' } });
-      else if (code === 'RATE_LIMIT_EXCEEDED') sendOpenAIError(res, 429, 'rate_limit_error', err.message);
-      else if (code === 'DIFFUSION_SERVICE_UNAVAILABLE') sendOpenAIError(res, 503, 'server_error', err.message);
-      else sendOpenAIError(res, 500, 'server_error', err?.message || 'Internal error');
+      const said = redactUrls(String(err?.message ?? ''));
+      if (code === 'PROMPT_BLOCKED') res.status(400).json({ error: { message: said, type: 'invalid_request_error', code: 'content_policy_violation' } });
+      else if (code === 'RATE_LIMIT_EXCEEDED') sendOpenAIError(res, 429, 'rate_limit_error', said);
+      else if (code === 'DIFFUSION_SERVICE_UNAVAILABLE') sendOpenAIError(res, 503, 'server_error', said);
+      else res.status(500).json({ error: failureBody(err) }); // 0.9.2 E2
     } finally {
       if (holding) await this.deps.pool.release(adapter, session);
     }

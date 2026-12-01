@@ -1,5 +1,5 @@
 // Copyright (c) 2025 Fabstir
-import { LLM_MAX_TOKENS } from '../config/llm-config';
+import { maxTokensField, requiredMaxTokens, seedField } from '../config/llm-config';
 import { normalizeNodeHttpUrl } from '../utils/validation';
 // SPDX-License-Identifier: BUSL-1.1
 
@@ -1640,6 +1640,8 @@ export class SessionManager implements ISessionManager {
         'IMAGES_NOT_SUPPORTED', { retryable: false },
       );
     }
+    const maxTokens = requiredMaxTokens(options?.maxTokens);   // null (no limit) refused before anything: REST requires the field (1.39.40)
+    const seed = seedField(options?.seed);   // an invalid seed refused before anything (1.39.42)
     if (!this.initialized) {
       throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
     }
@@ -1669,7 +1671,8 @@ export class SessionManager implements ISessionManager {
       const requestBody = {
         model: session.model,
         prompt: augmentedPrompt,  // Use RAG-augmented prompt
-        max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Allow longer responses for poems, stories, etc.
+        max_tokens: maxTokens,
+        ...seed,
         temperature: options?.temperature ?? 0.7,  // Add temperature for better responses
         // The node's InferenceRequest (handlers.rs): job_id is a u64 (a string fails to parse, 422) and session_id has no
         // camelCase alias; the settled refusal (409) and billing key on them (1.39.23 review)
@@ -1804,6 +1807,9 @@ export class SessionManager implements ISessionManager {
     }
 
     this.refuseIfNoLongerActive(sessionIdStr, session);   // names a settled session's reason (1.39.22)
+    // An unencrypted prompt must carry max_tokens (the node drops it silently otherwise): null refused before contact (1.39.40)
+    if (!session.encryption) requiredMaxTokens(options?.maxTokens);
+    seedField(options?.seed);   // refused before contact: the node would ignore an invalid seed (1.39.42)
     // Web search, decided on the user's text — never on the RAG documents (1.39.2) — and before any contact: in a storage
     // region an explicit request is refused here, not after the socket opened (1.39.27).
     const search = this.resolveSearch(session, prompt, options);
@@ -1813,8 +1819,9 @@ export class SessionManager implements ISessionManager {
     // A host without a vision path refuses images (node 8.67.2): refused here first, nothing sent (1.39.36 I2)
     if (options?.images && options.images.length > 0) await this.refuseImagesIfUnsupported(sessionIdStr, endpoint);
 
-    // Auto-detect image generation intent (like search intent auto-detection)
-    const imageIntent = analyzePromptForImageIntent(prompt);
+    // Auto-detect image generation intent (like search intent auto-detection). imageIntent: false turns it off: a coding
+    // agent's "Render a list of todos" is a prompt, not an image job (1.39.41).
+    const imageIntent = options?.imageIntent === false ? { isImageIntent: false as const } : analyzePromptForImageIntent(prompt);
     if (imageIntent.isImageIntent) {
       console.warn(`[SDK:sendPromptStreaming] Image intent detected, routing to generateImage()`);
       try {
@@ -2093,7 +2100,7 @@ export class SessionManager implements ISessionManager {
               webSearch: search.enabled,
               maxSearches: search.maxSearches,
               searchQueries: search.queries
-            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens }).catch((err) => {
+            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }).catch((err) => {
               console.error('[SessionManager] Failed to send encrypted message:', err);
               reject(err);
             });
@@ -2122,7 +2129,8 @@ export class SessionManager implements ISessionManager {
           const plaintextRequest: any = {
             model: session.model,
             prompt: augmentedPrompt,  // Use RAG-augmented prompt
-            max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Support comprehensive responses from large models
+            max_tokens: requiredMaxTokens(options?.maxTokens),   // plaintext: the node requires the field (null refused up front, 1.39.40)
+            ...seedField(options?.seed),   // 1.39.42
             temperature: options?.temperature ?? 0.7,
             stream: true
           };
@@ -2239,7 +2247,7 @@ export class SessionManager implements ISessionManager {
             webSearch: search.enabled,
             maxSearches: search.maxSearches,
             searchQueries: search.queries
-          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens });
+          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed });
 
           // Wait for encrypted response (non-streaming) - MUST accumulate chunks!
           let accumulatedResponse = '';  // Accumulate chunks even in non-streaming mode
@@ -2356,7 +2364,8 @@ export class SessionManager implements ISessionManager {
           const plaintextRequestNonStream: any = {
             model: session.model,
             prompt: augmentedPrompt,  // Use RAG-augmented prompt
-            max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Support comprehensive responses from large models
+            max_tokens: requiredMaxTokens(options?.maxTokens),   // plaintext: the node requires the field (null refused up front, 1.39.40)
+            ...seedField(options?.seed),   // 1.39.42
             temperature: options?.temperature ?? 0.7,
             stream: false
           };
@@ -2651,7 +2660,10 @@ export class SessionManager implements ISessionManager {
             responses: [],
             checkpoints: [],
             totalTokens: conversation.metadata.totalTokens || 0,
-            startTime: conversation.metadata.startTime || Date.now()
+            startTime: conversation.metadata.startTime || Date.now(),
+            // Left out before 1.39.40: a failed completion kept this entry with encryption undefined, and a later
+            // sendPromptStreaming then sent PLAINTEXT on an encrypted session. Same rule as its own restore.
+            encryption: conversation.metadata.encryption !== false
           } as SessionState;
 
           // Add to memory for this session
@@ -3125,7 +3137,7 @@ export class SessionManager implements ISessionManager {
     },
     images?: ImageAttachment[],
     thinking?: import('../types').ThinkingMode,
-    sampling?: { temperature?: number; maxTokens?: number }
+    sampling?: { temperature?: number; maxTokens?: number | null; seed?: number }
   ): Promise<void> {
 
     // Validate images before encryption (fail fast)
@@ -3173,7 +3185,8 @@ export class SessionManager implements ISessionManager {
       const structuredPayload: any = {
         prompt: message,
         model: currentSession.model,
-        max_tokens: sampling?.maxTokens ?? LLM_MAX_TOKENS,
+        ...maxTokensField(sampling?.maxTokens),   // null → no field: the node's own default (1.39.40)
+        ...seedField(sampling?.seed),   // 1.39.42 (node 8.67.11)
         temperature: sampling?.temperature ?? 0.7,
         stream: true,
       };
@@ -3506,6 +3519,8 @@ export class SessionManager implements ISessionManager {
         'IMAGES_NOT_SUPPORTED'
       );
     }
+    const maxTokens = requiredMaxTokens(options?.maxTokens);   // null (no limit) refused before anything: REST requires the field (1.39.40)
+    const seed = seedField(options?.seed);   // an invalid seed refused before anything (1.39.42)
 
     if (!this.initialized) {
       throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
@@ -3533,7 +3548,8 @@ export class SessionManager implements ISessionManager {
       const requestBody = {
         model: session.model,
         prompt: prompt,
-        max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Allow longer responses for poems, stories, etc.
+        max_tokens: maxTokens,
+        ...seed,
         temperature: options?.temperature ?? 0.7,  // Add temperature for better responses
         // The node's InferenceRequest (handlers.rs): job_id is a u64 (a string fails to parse, 422) and session_id has no
         // camelCase alias; the settled refusal (409) and billing key on them (1.39.23 review)

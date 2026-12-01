@@ -1,21 +1,23 @@
 // SSE streaming for /v1/chat/completions: OpenAI chat.completion.chunk deltas via
-// sse.ts, piped through the think-stripper, terminated by [DONE]. Client disconnect
+// sse.ts, split by the think splitter (reasoning → reasoning_content), terminated by [DONE]. Client disconnect
 // aborts the underlying prompt. Tool-call buffering (4.4) plugs into onToken.
 import {
-  generateMessageId, buildRoleDelta, buildContentDelta, buildFinishDelta, buildDoneEvent,
+  generateMessageId, buildRoleDelta, buildContentDelta, buildReasoningDelta, buildFinishDelta, buildDoneEvent, buildErrorEvent, openSseStream,
 } from './sse';
-import { createThinkStripper } from './think-stripper';
+import { createThinkSplitter, ThinkParts } from './think-stripper';
+import { finishFromNode } from './finish-reason';
+import { failureBody, logFailure } from './errors';
 
 export interface StreamParams {
   res: any;
   req?: any;
   model: string;
   /** Runs the prompt, streaming raw tokens to onToken; resolves with token usage. */
-  run: (onToken: (token: string) => void, signal: AbortSignal) => Promise<{ tokensUsed: number; inputTokens: number }>;
-  /** Optional per-token transform AFTER think-strip (4.4 tool parsing); defaults to a content delta. */
+  run: (onToken: (token: string) => void, signal: AbortSignal) => Promise<{ tokensUsed: number; inputTokens: number; finishReason?: string }>;
+  /** Optional per-token transform of CONTENT only (4.4 tool parsing); defaults to a content delta. Reasoning never reaches it. */
   onCleanToken?: (cleaned: string, write: (data: string) => void, msgId: string, model: string) => void;
-  /** Optional finalizer before the finish delta (4.4 flushes a buffered tool call). */
-  finalize?: (write: (data: string) => void, msgId: string, model: string) => { finishReason: string };
+  /** Optional finalizer before the finish delta (4.4 flushes a buffered tool call); a finishReason it returns overrides the node's. */
+  finalize?: (write: (data: string) => void, msgId: string, model: string) => { finishReason?: string };
 }
 
 function usageChunk(id: string, model: string, inputTokens: number, completionTokens: number): string {
@@ -30,33 +32,39 @@ function usageChunk(id: string, model: string, inputTokens: number, completionTo
 export async function streamChatCompletion(params: StreamParams): Promise<void> {
   const { res, req, model, run, onCleanToken, finalize } = params;
   const msgId = generateMessageId();
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-  const write = (data: string) => { res.write(data); };
+  const stream = openSseStream(res);
+  const write = stream.write;
   write(buildRoleDelta(msgId, model));
 
-  const stripThink = createThinkStripper();
-  const ac = new AbortController();
-  if (req?.on) req.on('close', () => ac.abort());
+  const think = createThinkSplitter();
+  const emit = ({ reasoning, content }: ThinkParts) => {
+    if (reasoning) write(buildReasoningDelta(msgId, model, reasoning));
+    if (!content) return;
+    if (onCleanToken) onCleanToken(content, write, msgId, model);
+    else write(buildContentDelta(msgId, model, content));
+  };
 
   try {
-    const { tokensUsed, inputTokens } = await run((token) => {
-      const cleaned = stripThink(token);
-      if (!cleaned) return;
-      if (onCleanToken) onCleanToken(cleaned, write, msgId, model);
-      else write(buildContentDelta(msgId, model, cleaned));
-    }, ac.signal);
+    // The SDK calls this from its own message handler: nothing may throw back into it (on an unencrypted session that
+    // ends the process). A failure here stops the prompt and fails the stream (0.9.2 review).
+    let callbackError: unknown;
+    const onToken = (token: string) => {
+      if (callbackError !== undefined) return;
+      try { emit(think.feed(token)); } catch (err) { callbackError = err; stream.abort(); }
+    };
+    const { tokensUsed, inputTokens, finishReason: nodeReason } = await run(onToken, stream.signal);
+    if (callbackError !== undefined) throw callbackError;
+    emit(think.end());
 
-    const finishReason = finalize ? finalize(write, msgId, model).finishReason : 'stop';
-    if (tokensUsed > 0) write(usageChunk(msgId, model, inputTokens, tokensUsed));
+    const finishReason = finalize?.(write, msgId, model).finishReason ?? finishFromNode(nodeReason);
     write(buildFinishDelta(msgId, model, finishReason));
+    if (tokensUsed > 0) write(usageChunk(msgId, model, inputTokens, tokensUsed));
     write(buildDoneEvent());
-    res.end();
-  } catch {
-    write(buildFinishDelta(msgId, model, 'stop'));
+    stream.end();
+  } catch (err: any) {
+    logFailure('chat.completions (stream)', model, err);
+    write(buildErrorEvent(failureBody(err)));
     write(buildDoneEvent());
-    res.end();
+    stream.end();
   }
 }

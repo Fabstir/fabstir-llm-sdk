@@ -5,6 +5,7 @@
 // Mounted only on the loopback daemon (bind enforced in 5.3); no extra auth.
 import { ethers } from 'ethers';
 import type { FabstirSDKCore } from '@fabstir/sdk-core';
+import { answered } from '../openai/errors';
 
 export interface ControlPlaneDeps {
   sdk: Pick<FabstirSDKCore, 'getPaymentManager'>;
@@ -57,7 +58,8 @@ export class DelegateControlPlane {
 
   /** Mount the control-plane routes onto an express app (loopback daemon only). */
   mount(app: { get: Function; post: Function }): void {
-    app.get('/v1/delegate/status', (q: any, s: any) => this.handleStatus(q, s));
-    app.post('/v1/delegate/payer', (q: any, s: any) => this.handlePayer(q, s));
+    // A failed RPC read answers 503 with the redacted cause, never an unhandled rejection (0.9.2 review).
+    app.get('/v1/delegate/status', answered('delegate.status', (q: any, s: any) => this.handleStatus(q, s), 503));
+    app.post('/v1/delegate/payer', answered('delegate.payer', (q: any, s: any) => this.handlePayer(q, s), 503));
   }
 }
