@@ -65,7 +65,7 @@ Until the delegate is authorised with allowance remaining, the inference routes 
 | `FABSTIR_GASLESS` | `1` = sponsored ERC-4337 delegate (USDC only, no ETH) | off (the delegate EOA needs ETH for gas) |
 | `FABSTIR_ACCOUNT_FACTORY`, `ENTRY_POINT_ADDRESS` | SimpleAccount factory and EntryPoint, required with `FABSTIR_GASLESS=1` (`NEXT_PUBLIC_…` names are accepted too) | — |
 | `FABSTIR_BUNDLER_URL`, `FABSTIR_PAYMASTER_URL` | gasless bundler / paymaster | the CDP Base Sepolia endpoint |
-| `FABSTIR_FAST_MODEL`, `FABSTIR_DEEP_MODEL` | model ids (`repo:file`); each must have a host. The deep one (else the fast one) is the default for `/v1/responses` and images | — |
+| `FABSTIR_FAST_MODEL`, `FABSTIR_DEEP_MODEL` | model ids (`repo:file`); each must have a host. The deep one (else the fast one) is the default for `/v1/responses` and images. Clients may send `fast` / `deep` as the model name (0.9.0) | — |
 | `FABSTIR_HOST` | **pin every session to one host address** (0.8.0) | AUTO selection |
 | `FABSTIR_OPENAI_PORT` | daemon port | `3457` |
 | `FABSTIR_BIND` | bind address; `0.0.0.0` also needs `FABSTIR_BIND_CONFIRM=1` | `127.0.0.1` |
@@ -75,6 +75,8 @@ Until the delegate is authorised with allowance remaining, the inference routes 
 | `FABSTIR_CHAIN_ID`, `FABSTIR_RPC_URL` | chain (84532 Base Sepolia) and RPC | `84532`, the chain's RPC |
 | `FABSTIR_AUTHORIZE_URL` | the URL a `402` points to | — |
 | `FABSTIR_PROOF_GRACE_MS` | wait for the host's proof before settling | `30000` |
+| `FABSTIR_TOOL_FORMAT` | the tool-call format the model is told to use. `auto` (0.9.3): the Qwen template's own `<function=…><parameter=…>` form for Qwen3.8 models, JSON (`<tool_call>{"name": …, "arguments": {…}}</tool_call>`) for others. `json` / `function` force one format for every model. Earlier calls are replayed in the same format. Any other value is refused at start-up | `auto` |
+| `FABSTIR_OPENAI_TRACE` | a folder: each completion's raw model output (before reasoning and tool calls are separated) is written there, one `0600` file per reply. Prompts are never written. For diagnosing a model's output; off in normal use | off |
 
 Contract addresses come from the SDK's chain registry. Without `FABSTIR_PAYER` the CLI is self-funded from
 `FABSTIR_PRIVATE_KEY` (orchestration / A2A, below).
@@ -89,6 +91,74 @@ Contract addresses come from the SDK's chain registry. Without `FABSTIR_PAYER` t
   before funding (sdk-core 1.39.10).
 - "Answers" means `GET /v1/health` returns a 2xx with a status, as nodes ≥ 8.39.0 do; an older node reads as not
   answering.
+
+## Using a coding agent (OpenCode)
+
+Print a ready `opencode.json` for the daemon. Run it where the daemon's environment is set, since it reads the models
+from `FABSTIR_DEEP_MODEL` / `FABSTIR_FAST_MODEL`:
+
+```bash
+fabstir-orchestrator opencode-config --context 131072 > opencode.json                # OpenCode 2.x
+fabstir-orchestrator opencode-config --context 131072 --opencode-v1 > opencode.json  # OpenCode 1.x
+```
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--port N` | the daemon's port as OpenCode reaches it (the published port if the daemon runs in a container) | `FABSTIR_OPENAI_PORT` (3457) |
+| `--host H` | the daemon's host as OpenCode sees it (`host.openshell.internal` inside an OpenShell sandbox) | `127.0.0.1` |
+| `--context N` | the host's context window in tokens (the UK host: 131072), so OpenCode manages its context | not declared (a note on stderr) |
+| `--output N` | the output limit, which OpenCode sends as its `max_tokens` | `32768` |
+| `--opencode-v1` | the `provider` / `npm` / `options` shape that OpenCode 1.x reads (it needs `--context` for any limit) | the current `providers` shape |
+
+The config names the provider `fabstir` ("Platformless AI"), lists the models as `deep` and/or `fast` with readable
+names, turns tools and reasoning on, declares the limits, makes `fabstir/deep` (else `fabstir/fast`) the default and
+sets `"share": "disabled"`. It holds no key.
+
+What the daemon does for an agent (0.9.0 / 0.9.1):
+
+- **Model names.** `deep` and `fast` stand for `FABSTIR_DEEP_MODEL` and `FABSTIR_FAST_MODEL` in the `model` field.
+  `/v1/models` lists them after the full ids. A reply names the full id, and an alias shares one session with its
+  full id.
+- **Tool definitions.** The model is given each tool's full JSON definition (description and every parameter with its
+  type) inside `<tools>…</tools>`, as the Qwen and Hermes templates list them, on chat and Responses alike (0.9.2).
+- **Tool calls.** Inside `<tool_call>`, the daemon accepts three shapes: JSON (what it asks for), the
+  `<function=NAME><parameter=KEY>…</parameter></function>` form that Qwen models use, and the older
+  `<arg_key>`/`<arg_value>` form. A parameter value may be a whole source file. Values are typed from the tool's
+  schema: a `string` parameter stays text.
+  - A `<function=…>` call without the `<tool_call>` wrapper counts only when its name is one of the request's tools.
+  - A reply that ends inside `<tool_call>` without the closing tag still makes a call when what it holds is complete:
+    strictly valid JSON naming one of the request's tools, or a function form whose `</function>` arrived (0.9.1).
+- **Reasoning** (`<think>…</think>`) never reaches the reply text, however long it runs. When a client sends an earlier
+  turn's reasoning back (`reasoning_content`, or `reasoning`), it is replayed at the start of that turn, as the model's
+  template does (0.9.3).
+  - Chat completions sends it as `reasoning_content` (streaming deltas and the final message).
+  - `/v1/responses` leaves it out.
+  - A reply cut off inside its reasoning has empty text.
+- **Web search** is requested only when the client asks: chat `web_search_options`, or a Responses `web_search` tool
+  (0.9.3). Otherwise every prompt goes with web search off.
+- **Seed.** Chat completions' `seed` (a whole number 0–4294967294) is passed to the host, so a retry can reproduce a
+  reply (0.9.4; hosts on node 8.67.11+). Without one the host draws a random seed.
+- **Output limit.** The client's `max_tokens` (or OpenAI's newer `max_completion_tokens`) is passed through. With
+  neither, the SDK's default applies: 32768 from sdk-core 1.39.40 (`LLM_MAX_TOKENS` overrides it); the host clamps it
+  to its context window.
+- **`finish_reason`** is `length` when the host stopped at `max_tokens`, and `tool_calls` when the reply made a tool
+  call. `/v1/responses` reports `incomplete` with `max_output_tokens` when cut off.
+- **Long silences.** During a long silence (a session being funded, a long tool call being assembled), a stream sends
+  an SSE comment every 15 s so that clients do not time out.
+- **Disconnects and failures.** A streaming client that disconnects stops the prompt, so nothing more is spent on it.
+  That session is then ended rather than reused, because the host may still send the cancelled reply's last tokens;
+  the next request opens a new one. A stream that fails ends with an error event (chat) or `response.failed`
+  (Responses), never as an empty reply.
+- **Limits (0.9.2).**
+  - At most 8 requests per model are in flight; the next answers `429` (clients retry).
+  - Images: at most 10 per request, and 20 MB in all. A URL is fetched with a 15 s timeout.
+  - `n` for images is 1–10.
+  - A malformed request answers `400 invalid_request_error`. No request can stop the daemon.
+  - Tools other than function tools (e.g. Responses built-ins) are ignored.
+- **Why a request failed.** A failure answers with the error's code and its causes (e.g. "Session setup failed after
+  funding — caused by: …"), in the 500 body, the stream's error event or `response.failed`. Each failure is also
+  written as one line on stderr, with any session or job id, so an operator can see money committed (0.9.2). Prompts
+  and keys are never logged.
 
 ## Running an agent in an NVIDIA OpenShell sandbox
 

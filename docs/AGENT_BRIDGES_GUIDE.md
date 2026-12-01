@@ -215,7 +215,8 @@ FABSTIR_PRIVATE_KEY=... FABSTIR_RPC_URL=... FABSTIR_FAST_MODEL=... FABSTIR_DEEP_
 | `FABSTIR_AUTHORIZE_URL` | — | URL returned in the `402` gate so the UI can authorize the delegate. |
 | `FABSTIR_SESSION_DEPOSIT` | `0.001` | Per-session USDC deposit. |
 | `FABSTIR_RPC_URL` | chain default | Base-Sepolia RPC. |
-| `FABSTIR_FAST_MODEL` / `FABSTIR_DEEP_MODEL` | — | Model strings (`{repo}:{file}`) the daemon can serve. |
+| `FABSTIR_FAST_MODEL` / `FABSTIR_DEEP_MODEL` | — | Model strings (`{repo}:{file}`) the daemon can serve. Clients may send `fast` / `deep` as the model name; `/v1/models` lists them (0.9.0). |
+| `FABSTIR_OPENAI_TRACE` | off | A folder: each completion's raw model output is written there (one `0600` file per reply, prompts never), for diagnosing a model's output shape (0.9.0). |
 
 #### Chain env (required)
 
@@ -280,6 +281,12 @@ The bridge listens on `0.0.0.0`, so cross-host connections work as long as the f
 
 ## 6. Wiring OpenCode → `openai-bridge`
 
+> **With the orchestrator daemon (§4a), do not write this by hand.** `fabstir-orchestrator opencode-config` (orchestrator
+> 0.9.0) prints a ready `opencode.json`: the daemon's base URL, its models as the short names `deep` / `fast`,
+> readable names, and tools and reasoning on. The default is OpenCode 2.x's `providers` shape; `--opencode-v1` prints
+> the 1.x shape below. `--port` / `--host` set the address OpenCode dials. See the orchestrator README, "Using a coding
+> agent". The rest of this section is for the deprecated `openai-bridge`.
+
 OpenCode reads its config from `~/.config/opencode/opencode.json` (global) or `opencode.json` in the current project. Use the OpenAI-compatible provider (the OpenCode config schema evolves between versions — adjust field names if your build differs):
 
 ```jsonc
@@ -296,7 +303,7 @@ OpenCode reads its config from `~/.config/opencode/opencode.json` (global) or `o
       "models": {
         "qwen-coder": {
           "name": "Qwen 3.6 35B-A3B (Fabstir host)",
-          "tools": true,
+          "tool_call": true,
           "reasoning": true
         }
       }

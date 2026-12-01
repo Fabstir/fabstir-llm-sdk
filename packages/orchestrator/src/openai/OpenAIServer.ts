@@ -10,6 +10,8 @@ import { ChatCompletionsHandler, ChatHandlerConfig } from './chat-completions';
 import { ImagesHandler, ImagesConfig } from './images';
 import { ResponsesHandler, ResponsesConfig } from './responses';
 import { makeAuthGate, AuthGate } from './gating';
+import { listedAliases } from './model-alias';
+import { answered, failureBody, logFailure } from './errors';
 
 export interface OpenAIServerDeps {
   pool: SessionPool;
@@ -38,16 +40,29 @@ export class OpenAIServer {
   private registerRoutes(): void {
     // Gate inference routes (NOT /v1/models or the control plane) until authorized.
     const gated = this.deps.gate ? [makeAuthGate(this.deps.gate)] : [];
-    this.app.post('/v1/chat/completions', ...gated, (req: Request, res: Response) => this.chat.handle(req, res as any));
-    this.app.post('/v1/images/generations', ...gated, (req: Request, res: Response) => this.images.handle(req, res as any));
-    this.app.post('/v1/responses', ...gated, (req: Request, res: Response) => this.responses.handle(req, res as any));
-    this.app.get('/v1/models', (req: Request, res: Response) => this.handleModels(req, res));
+    this.app.post('/v1/chat/completions', ...gated, answered('chat.completions', (req, res) => this.chat.handle(req, res)));
+    this.app.post('/v1/images/generations', ...gated, answered('images', (req, res) => this.images.handle(req, res)));
+    this.app.post('/v1/responses', ...gated, answered('responses', (req, res) => this.responses.handle(req, res)));
+    this.app.get('/v1/models', answered('models', (req, res) => this.handleModels(req, res)));
+    // A body that is not JSON (or too large) answers OpenAI-shaped, never express's HTML page with a stack (0.9.2).
+    this.app.use((err: any, req: any, res: any, next: (e?: any) => void) => {
+      if (res.headersSent) return next(err);
+      if (err?.type === 'entity.parse.failed') {
+        res.status(400).json({ error: { message: 'The request body is not valid JSON', type: 'invalid_request_error' } });
+      } else if (err?.type === 'entity.too.large') {
+        res.status(413).json({ error: { message: 'The request body is too large', type: 'invalid_request_error' } });
+      } else {
+        logFailure(String(req?.path ?? 'request'), undefined, err);
+        res.status(500).json({ error: failureBody(err) });
+      }
+    });
   }
 
-  /** GET /v1/models — the models the pool can actually serve (≥1 host), OpenAI-shaped. */
+  /** GET /v1/models — the models the pool can actually serve (≥1 host), OpenAI-shaped, then their aliases (0.9.0 A2). */
   async handleModels(_req: any, res: any): Promise<void> {
     const created = Math.floor(Date.now() / 1000);
-    const data = this.deps.modelRouter.getAvailableModels().map(id => ({
+    const available = this.deps.modelRouter.getAvailableModels();
+    const data = [...available, ...listedAliases(this.deps.config.aliases, available)].map(id => ({
       id, object: 'model', created, owned_by: 'fabstir',
     }));
     res.status(200).json({ object: 'list', data });

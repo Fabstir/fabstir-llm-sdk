@@ -359,7 +359,7 @@ describe('Review round 1', () => {
     mgr.getSession('1434').status = 'paused';
     ws.emit(settledFrame('1434'));
     expect(mgr.getSession('1434').status).toBe('completed');
-    await expect(mgr.resumeSession(B)).rejects.toBeDefined();
+    await expect(mgr.resumeSession(B)).rejects.toMatchObject({ code: 'SESSION_PAUSE_UNSUPPORTED' });   // 1.39.34
   });
 
   it('m3: a refusal on a dedicated socket leaves the shared socket\'s waiters alone', async () => {

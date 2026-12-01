@@ -31,6 +31,8 @@ export { PaymentManager as PaymentManagerMultiChain } from './managers/PaymentMa
 export { StorageManager } from './managers/StorageManager';
 export type { S5ConnectionStatus, SyncStatus } from './managers/StorageManager';
 export { SessionManager } from './managers/SessionManager';
+export { SessionGroupManager } from './managers/SessionGroupManager';
+export type { ISessionGroupManager } from './interfaces/ISessionGroupManager';
 // FC1.6 session-auth: consumers import these to type the /fiat/session response
 // they pass straight through to registerDelegatedSession / postSessionAuth.
 export type { SessionAuthorisation, DelegatedSessionConfig, ExternalSessionConfig, ExtendedSessionConfig } from './managers/SessionManager';
@@ -158,8 +160,18 @@ export {
   generateS5SeedFromAddress,
   hasCachedSeed,
   exportAllCachedSeeds,
-  SEED_DOMAIN_SEPARATOR
+  SEED_DOMAIN_SEPARATOR,
+  // Storage regions (1.39.27)
+  deriveRegionalS5Seed,
+  s5PhraseToSeedBytes,
+  REGION_SEED_INFO_PREFIX
 } from './utils/s5-seed-derivation';
+export { STORAGE_REGIONS } from './config/storage-regions';
+export type { StorageRegion, StorageRegionEntry, RegionHost, RegionHostListSource } from './config/storage-regions';
+// The owner-signed region host list (1.39.37): its verifier (the signing tool uses it) and the status the SDK reports.
+export { parseSignedRegionHosts, RegionHostListError } from './config/region-host-list';
+export type { RegionHostList, RegionHostListFault } from './config/region-host-list';
+export type { RegionHostListStatus, RegionHostListUnavailable } from './utils/region-host-directory';
 
 // Export web search errors
 export { WebSearchError } from './errors/web-search-errors';
@@ -170,6 +182,7 @@ export { ContextLimitError } from './errors/context-errors';
 // Export image generation errors
 export { ImageGenerationError } from './errors/image-generation-errors';
 export { analyzePromptForImageIntent, type ImageIntentResult } from './utils/image-intent-analyzer';
+export { IMAGE_INPUT_CODES, type ImageInputSupport } from './utils/host-image-input';
 export { RAG_CONTEXT_START_MARKER, RAG_CONTEXT_END_MARKER } from './utils/rag-prompt';
 
 // Canonical LTX megapixel-frame token count — the exact maths generate() uses for the over-claim
@@ -266,5 +279,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.23';
+export const VERSION = '1.39.42';
 export const SDK_TYPE = 'browser';

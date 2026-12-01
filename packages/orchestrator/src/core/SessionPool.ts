@@ -111,29 +111,36 @@ export class SessionPool {
       );
     }
 
-    // (a) Live on-chain remaining allowance (delegate mode). The on-chain approval
-    // is the authoritative ceiling; this refuses cleanly BEFORE any session call.
-    if (this.config.delegatePayer) {
-      const pm = this.config.sdk.getPaymentManager() as any;
-      const delegate = await (this.config.signer as any)?.getAddress();
-      const { remaining } = await pm.getDelegateAuthorization({ payer: this.config.delegatePayer, delegate });
-      const committedBase = BigInt(Math.round(committed * 1e6)); // USDC base units
-      if (committedBase > BigInt(remaining)) {
-        this.releaseSlot();
-        throw capError(
-          `Allowance exceeded: committed ${committedBase} would exceed remaining allowance ${remaining}`,
-          'CAP_EXCEEDED_ALLOWANCE',
-        );
-      }
-    }
-
     try {
+      // (a) Live on-chain remaining allowance (delegate mode). The on-chain approval
+      // is the authoritative ceiling; this refuses cleanly BEFORE any session call.
+      // Inside the try (0.9.2): a failed read must give the slot back, or a few RPC
+      // failures would leave every later request waiting for a slot forever.
+      if (this.config.delegatePayer) {
+        const pm = this.config.sdk.getPaymentManager() as any;
+        const delegate = await (this.config.signer as any)?.getAddress();
+        const { remaining } = await pm.getDelegateAuthorization({ payer: this.config.delegatePayer, delegate });
+        const committedBase = BigInt(Math.round(committed * 1e6)); // USDC base units
+        if (committedBase > BigInt(remaining)) {
+          throw capError( // the catch below gives the slot back
+            `Allowance exceeded: committed ${committedBase} would exceed remaining allowance ${remaining}`,
+            'CAP_EXCEEDED_ALLOWANCE',
+          );
+        }
+      }
+
+      const parent = (this.config.sdk as any).config ?? {};
+      // The parent's storage region (sdk-core 1.39.27): its hosts only. In a region a signer has no identity but the
+      // base seed (never the address-derived one), so the parent's is passed on; Global children are as before.
+      const regional = parent.storageRegion !== undefined && parent.storageRegion !== 'global';
       const sdk = new FabstirSDKCore({
         chainId: this.config.chainId,
-        rpcUrl: (this.config.sdk as any).config?.rpcUrl ?? '',
-        contractAddresses: (this.config.sdk as any).config?.contractAddresses ?? {},
+        rpcUrl: parent.rpcUrl ?? '',
+        contractAddresses: parent.contractAddresses ?? {},
         // Per-acquire SDKs only run sessions (sendPrompt) — no S5 persistence/RAG.
         skipS5: true,
+        ...(parent.storageRegion !== undefined ? { storageRegion: parent.storageRegion } : {}),
+        ...(regional && parent.s5Config?.seedPhrase ? { s5Config: { seedPhrase: parent.s5Config.seedPhrase } } : {}),
       } as any);
       if (this.config.delegatePayer) {
         // Delegate-pays: the per-acquire SDK spends the payer's capped USDC
@@ -164,7 +171,12 @@ export class SessionPool {
     }
   }
 
-  async release(adapter: SessionAdapter, session: OrchestratorSession): Promise<void> {
+  /**
+   * Return a session. It is cached for reuse unless one is already cached for the model, or `retire` is set: a session
+   * whose prompt was cancelled may still receive that prompt's last frames from the node, so it must not serve the
+   * next request (orchestrator 0.9.0, review round 2). A retired session is ended like a duplicate.
+   */
+  async release(adapter: SessionAdapter, session: OrchestratorSession, opts?: { retire?: boolean }): Promise<void> {
     // Find and remove entry from active set
     let matched: PoolEntry | undefined;
     for (const entry of this.active) {
@@ -173,7 +185,7 @@ export class SessionPool {
     if (matched) this.active.delete(matched);
 
     // Cache for reuse if no entry cached for this model — keep session alive
-    if (matched && !this.cached.has(session.model)) {
+    if (matched && !opts?.retire && !this.cached.has(session.model)) {
       this.cached.set(session.model, matched);
       this.releaseSlot();
       return;
@@ -203,7 +215,8 @@ export class SessionPool {
         // Settlement errors after grace period are non-fatal
       }
     };
-    if (graceMs > 0) {
+    // Delegate mode settles nothing here (the host does): no promise to keep (0.9.2).
+    if (graceMs > 0 && !this.config.delegatePayer) {
       this.pendingSettlements.push(settle());
     } else {
       await settle();

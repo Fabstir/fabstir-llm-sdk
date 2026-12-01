@@ -1,5 +1,5 @@
 // Copyright (c) 2025 Fabstir
-import { LLM_MAX_TOKENS } from '../config/llm-config';
+import { maxTokensField, requiredMaxTokens, seedField } from '../config/llm-config';
 import { normalizeNodeHttpUrl } from '../utils/validation';
 // SPDX-License-Identifier: BUSL-1.1
 
@@ -30,6 +30,7 @@ import {
   ImageAttachment,
   PromptOptions,
   TokenUsageInfo,
+  SessionInitInfo,
   ContextInfo,
   HostHealthInfo,
   SessionStatusInfo,
@@ -41,7 +42,7 @@ import { PaymentManager } from './PaymentManager';
 import { StorageManager } from './StorageManager';
 import { HostManager, PRICE_PRECISION } from './HostManager';
 import { EncryptionManager } from './EncryptionManager';
-import { WebSocketClient } from '../websocket/WebSocketClient';
+import { WebSocketClient, type WebSocketOptions } from '../websocket/WebSocketClient';
 import { ChainRegistry } from '../config/ChainRegistry';
 import { UnsupportedChainError, ChainMismatchError } from '../errors/ChainErrors';
 import { withTimeout } from '../utils/with-timeout';
@@ -51,6 +52,7 @@ import { WebSearchError } from '../errors/web-search-errors';
 import { ContextLimitError } from '../errors/context-errors';
 import { bytesToHex } from '../crypto/utilities';
 import { resolveWebSearch } from '../utils/search-query-resolver';
+import { RegionPolicy, webSearchRefusedInRegion, HOST_GATE_CODES } from '../utils/region-policy';
 import { RAG_CONTEXT_START_MARKER, RAG_CONTEXT_END_MARKER } from '../utils/rag-prompt';
 import { analyzePromptForImageIntent } from '../utils/image-intent-analyzer';
 import { recoverFromCheckpointsFlow, recoverFromCheckpointsFlowWithHttp } from '../utils/checkpoint-recovery';
@@ -77,6 +79,7 @@ import { toServeBackError, firstResponseTimeoutMs } from '../utils/training-serv
 import { submitTrainingWs } from '../utils/training-ws';
 import type { TrainingHandle, TrainingWsOptions } from '../utils/training-ws';
 import type { TrainingJob } from '../types/training.types';
+import { readImageInputSupport, imageInputRefusal, type ImageInputSupport } from '../utils/host-image-input';
 
 /**
  * Check if a string is a bytes32 hash (0x + 64 hex chars)
@@ -145,6 +148,10 @@ function convertModelHashToName(modelHashOrName: string): string {
  * release the session. `registered` — the in-memory session exists (every stage after the registry write).
  */
 // The ids are whatever the funding call returned (PaymentManager's result type is a loose union).
+/** A count the host sent, or undefined: a missing or malformed count is unknown, never 0 (1.39.39). */
+const countOrUnknown = (value: unknown): number | undefined =>
+  (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined);
+
 /**
  * Failures worth another result-fetch attempt: the wire, not a verdict (1.39.15). The transport codes of TrainingManager's
  * TRANSPORT_SDK_CODES except SESSION_INIT_ERROR (the node refusing the init will refuse the next one too), plus the fetch's
@@ -153,6 +160,9 @@ function convertModelHashToName(modelHashOrName: string): string {
 const TRANSIENT_FETCH_CODES = new Set([
   'WS_CONNECTION_ERROR', 'WS_CREATE_ERROR', 'WS_TIMEOUT', 'WS_NOT_CONNECTED', 'WS_SEND_ERROR', 'WS_RECONNECT_FAILED',
   'SESSION_AUTH_UNREACHABLE', 'RESPONSE_TIMEOUT', 'HOST_PUBKEY_UNAVAILABLE', 'NO_API_URL',
+  // The storage region holds no usable host list just now (1.39.37): nothing was sent, the list is fetched again by
+  // itself, and the job is still running and billing on the host — ending here would invite a second, paid submit.
+  'REGION_HOST_LIST_UNAVAILABLE',
 ]);
 function isTransientFetchFailure(err: any): boolean {
   if (err instanceof TranscodeError) {
@@ -163,7 +173,8 @@ function isTransientFetchFailure(err: any): boolean {
 }
 
 /** A job that rides `submitOverTransport`; one per session at a time (1.39.14). */
-type SessionJobKind = 'transcode' | 'ltx' | 'training';
+/** 'close': closeUnsubmittedSession's session start holds the slot too, so a job's key is never replaced (1.39.29). */
+type SessionJobKind = 'transcode' | 'ltx' | 'training' | 'close';
 
 function fundedSetupFailed(sessionId: unknown, jobId: unknown, stage: 'registry' | 'conversation-log' | 'session-group-link', cause: any): SDKError {
   // A step that landed, only its head not recorded (§34 OO4), completed the setup: said at the top — use the session
@@ -324,6 +335,14 @@ export interface ExternalSessionConfig {
   onServeBackError?: (error: TrainingError) => void;
 }
 
+/** The refusal of pauseSession / resumeSession (1.39.34): the host protocol has no pause. */
+function pauseUnsupported(method: string): SDKError {
+  return new SDKError(
+    `${method} is not supported: a host session cannot be paused — closing its connection makes the host settle it and refund the unused deposit. Use endSession to end a session, or keep its connection open.`,
+    'SESSION_PAUSE_UNSUPPORTED', { retryable: false },
+  );
+}
+
 export class SessionManager implements ISessionManager {
   private paymentManager: PaymentManager;
   private storageManager: StorageManager;
@@ -404,6 +423,8 @@ export class SessionManager implements ISessionManager {
   private readonly dedicatedSettledFrameListener = (data: any) => this.onSettledFrame(data, false);
   /** Hosts trusted with confidential jobs, lower-cased; undefined = none configured, so none allowed (1.39.19). */
   private confidentialHosts?: Set<string>;
+  /** The storage region's host gate (1.39.27); Global (unrestricted) until the SDK installs its region's. */
+  private regionPolicy: RegionPolicy = new RegionPolicy('global');
   /** Per session id: whether its node reports `session-job-completion` (1.39.15 H1). Only definitive answers are kept. */
   private jobCompletionNodes: Map<string, boolean> = new Map();
   /** When sharedConnectionHoldsKey's probe last failed, per session (round 3 m3). */
@@ -411,6 +432,12 @@ export class SessionManager implements ISessionManager {
   /** How long a failed probe makes sharedConnectionHoldsKey re-init without asking again. */
   static HOLDS_KEY_PROBE_RETRY_MS = 60_000;
   /** The one job in flight per session id (1.39.14, IMPLEMENTATION-SESSION-JOB-EXCLUSIVE G1). */
+  /** Each session host's answer on image input (1.39.36 I2), kept once the host answered. */
+  private imageInputBySession = new Map<string, ImageInputSupport>();
+  /** What the host said at each session's last acked init (node 8.67.6 history_messages_held; 1.39.39). */
+  private sessionInitInfo = new Map<string, SessionInitInfo>();
+  /** The session_init_ack counts (node 8.67.1) per connection that carried an init (1.39.35). */
+  private initAckCounts = new WeakMap<object, { otherConnections: number; workInFlight: number }>();
   private jobsInFlight: Map<string, SessionJobKind> = new Map();
   /** Serializes init handshakes so two mint->send->ack sequences cannot interleave. */
   private initChain: Promise<void> = Promise.resolve();
@@ -737,6 +764,25 @@ export class SessionManager implements ISessionManager {
    * A re-registered session may name another node, model, job or lora: forget what its node reported, and unbind its key
    * from the shared connection it owns, so the next operation inits with the new record (Milestone B round 5).
    */
+  /**
+   * Refuses (IMAGE_INPUT_UNAVAILABLE) when the session's host reports no vision path (1.39.36 I2). Its /v1/version is read
+   * once per session and kept once the host answers; an unknown answer (an older node, a failed read) sends as before.
+   */
+  private async refuseImagesIfUnsupported(sessionId: string, endpoint: string): Promise<void> {
+    let support = this.imageInputBySession.get(sessionId);
+    if (support === undefined) {
+      const read = await readImageInputSupport(SessionManager.nodeRestBase(endpoint));
+      support = read.support;
+      if (read.answered) this.imageInputBySession.set(sessionId, support);
+    }
+    if (support === 'unsupported') {
+      throw new SDKError(
+        'This host does not accept image input (no vision path): the message was not sent and nothing was billed. Choose a host whose image input is supported, or send the message without images.',
+        'IMAGE_INPUT_UNAVAILABLE', { retryable: false, sessionId, source: 'sdk' },
+      );
+    }
+  }
+
   private forgetSessionTransportFacts(sessionId: string): void {
     // Adopted from elsewhere (a card service, a reload): it may already be settled (1.39.21 S1)
     this.markMaySettle(sessionId);
@@ -745,6 +791,8 @@ export class SessionManager implements ISessionManager {
     this.settledNoticeNodes.delete(sessionId);
     this.settledRestNodes.delete(sessionId);
     this.jobCompletionNodes.delete(sessionId);
+    this.imageInputBySession.delete(sessionId);
+    this.sessionInitInfo.delete(sessionId);
     this.holdsKeyProbeFailedAt.delete(sessionId);
     if (this.wsSessionId === sessionId) {
       this.sessionKeyGeneration = undefined;
@@ -815,6 +863,15 @@ export class SessionManager implements ISessionManager {
   /**
    * Subscribe to connection identity changes on the active client.
    */
+  /** A shared socket's options: it reconnects by itself after a drop, but never to a host the region no longer allows
+   *  (1.39.37: the list can change, or expire, under an open session). */
+  private sharedSocketOptions(session: SessionState): WebSocketOptions & { chainId: number } {
+    return {
+      chainId: session.chainId,
+      shouldReconnect: () => this.regionPolicy.allows({ address: session.provider, endpoint: session.endpoint }, this.endpointTransform),
+    };
+  }
+
   private watchConnectionIdentity(client: WebSocketClient): void {
     // 1.39.22: the node's settled notice and refusal, on every shared client; on a notice node a new connection is read
     this.settledFrameUnsubscribe?.();
@@ -835,6 +892,7 @@ export class SessionManager implements ISessionManager {
    */
   setHostManager(hostManager: HostManager): void {
     this.hostManager = hostManager;
+    this.shareRegionTransform();
   }
 
   /**
@@ -896,6 +954,12 @@ export class SessionManager implements ISessionManager {
    */
   setEndpointTransform(transform: (url: string) => string): void {
     this.endpointTransform = transform;
+    this.shareRegionTransform();
+  }
+
+  /** The HostManager's region gate accepts the URLs this SessionManager reaches hosts at (1.39.27). */
+  private shareRegionTransform(): void {
+    (this.hostManager as { setRegionTransform?: (t?: (url: string) => string) => void } | undefined)?.setRegionTransform?.(this.endpointTransform);
   }
 
   /**
@@ -945,6 +1009,10 @@ export class SessionManager implements ISessionManager {
       throw new UnsupportedChainError(config.chainId, ChainRegistry.getSupportedChains());
     }
 
+    // In a region (1.39.27): a session forcing web search on is refused, and with no host listed nothing is chosen.
+    if (config.webSearch) this.refuseWebSearchInRegion('session webSearch.forceEnabled', config.webSearch);
+    this.regionPolicy.assertOpen('session');
+
     // Extract parameters for backward compatibility
     const model = config.modelId || config.model;
     let provider = config.host || config.provider;
@@ -953,7 +1021,9 @@ export class SessionManager implements ISessionManager {
     // Host and endpoint are settled BEFORE any funding (1.39.10). A host the SDK chose (AUTO) or whose endpoint it looked
     // up (an explicit host with no endpoint) must answer GET /v1/health first; an endpoint the caller supplied is theirs.
     if (provider && !endpoint) {
+      this.assertRegionHost({ address: provider, job: 'session' });             // before the registry read
       endpoint = await this.registryEndpoint(provider, convertModelToBytes32(model));
+      this.assertRegionHost({ address: provider, endpoint, job: 'session' });   // before the health probe
       if ((await this._checkHostHealth(endpoint)).status === 'unreachable') {
         throw new SDKError(`Host ${provider} did not answer at ${endpoint}/v1/health — no session opened`, 'HOST_UNREACHABLE', { host: provider, endpoint });
       }
@@ -969,12 +1039,27 @@ export class SessionManager implements ISessionManager {
 
       // Select a host that answers: one that does not is excluded and selection runs again over the rest.
       const unreachable: { host: string; endpoint: string }[] = [];
+      // In a region only its hosts are candidates (filtered before ranking) and none outside is contacted (1.39.27).
+      const inRegion = (h: { address: string; apiUrl?: string | null }) =>
+        this.regionPolicy.allows({ address: h.address, endpoint: endpoint ?? h.apiUrl ?? undefined }, this.endpointTransform);
+      const allow = this.regionPolicy.restricted ? inRegion : undefined;
+      const outsideRegion: string[] = [];   // a selection service that ignored `allow`: skipped all the same
       for (;;) {
-        const excluded = unreachable.map((u) => u.host);
-        const selectedHost = await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded);
+        const excluded = [...unreachable.map((u) => u.host), ...outsideRegion];
+        const selectedHost = allow   // Global: called exactly as before 1.39.27
+          ? await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded, allow)
+          : await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded);
         if (!selectedHost || excluded.some((a) => a.toLowerCase() === selectedHost.address.toLowerCase())) {
-          const skipped = unreachable.length ? `; did not answer: ${excluded.join(', ')}` : '';
+          if (this.regionPolicy.restricted && unreachable.length === 0) {
+            // Or, with no usable list any more (it expired meanwhile): that refusal instead (1.39.37).
+            throw this.regionPolicy.noneListed('session', `no host on this region's list serves model "${model}" — no session opened`);
+          }
+          const skipped = unreachable.length ? `; did not answer: ${unreachable.map((u) => u.host).join(', ')}` : '';
           throw new SDKError(`No hosts available for model "${model}" (hash: ${modelIdForSelection})${skipped}`, 'NO_HOSTS_AVAILABLE', { unreachable });
+        }
+        if (allow && !allow(selectedHost)) {
+          outsideRegion.push(selectedHost.address);
+          continue;
         }
         if (endpoint) { // an endpoint the caller passed is used as given (transformed, as before) — not probed
           provider = selectedHost.address;
@@ -1004,6 +1089,8 @@ export class SessionManager implements ISessionManager {
 
       console.log(`[SessionManager] Auto-selected host: ${provider}, endpoint: ${endpoint} (mode: ${mode})`);
     }
+    // Whatever path chose them, the host and endpoint the session will be funded for (1.39.27).
+    this.assertRegionHost({ address: provider, endpoint, job: 'session' });
 
     // NEW (Phase 6.2): Enable encryption by default (opt-out with encryption: false)
     const enableEncryption = config.encryption !== false;
@@ -1223,6 +1310,9 @@ export class SessionManager implements ISessionManager {
       if (['SESSION_FUNDED_SETUP_FAILED', 'SESSION_ID_UNRESOLVED', 'SESSION_NOT_FUNDED', 'SESSION_FUNDING_UNCERTAIN'].includes(error?.code)) {
         throw error;
       }
+      // A host-gate refusal keeps its own code wherever in the call it arises (1.39.37): the region's list can change or
+      // expire between the check above and the funding step's own, and nothing was funded.
+      if (HOST_GATE_CODES.has(error?.code)) throw error;
 
       // Whether retrying may help is the cause's own verdict, when it gives one — nothing was funded, but an
       // unclassified failure is not assumed to pass (§19 Z14).
@@ -1276,6 +1366,7 @@ export class SessionManager implements ISessionManager {
    * re-seed or two chains sharing an id.
    */
   registerExternalSession(config: ExternalSessionConfig): void {
+    this.assertRegionHost({ address: config.hostAddress, endpoint: config.endpoint, job: 'session' });   // 1.39.27
     // Re-seeding replaces the record (prompts, tokens, lora); never under a running job (1.39.14, G8).
     this.refuseIfJobInFlight(String(config.sessionId));
     // The record may now name another node, so what its old node reported no longer applies (1.39.15).
@@ -1333,6 +1424,7 @@ export class SessionManager implements ISessionManager {
     sessionId: bigint | string,
     authorisation: SessionAuthorisation
   ): Promise<{ delivered: boolean }> {
+    this.assertRegionHost({ endpoint: nodeHttpUrl, job: 'session-auth' });   // 1.39.27
     if (!/^https?:\/\//i.test(nodeHttpUrl)) {
       throw new SDKError(
         `Invalid nodeHttpUrl for session-auth (must be http(s)): ${nodeHttpUrl}`,
@@ -1408,6 +1500,10 @@ export class SessionManager implements ISessionManager {
   async registerDelegatedSession(config: DelegatedSessionConfig): Promise<void> {
     const sessionId = config.sessionId;
     const sessionIdStr = sessionId.toString();
+    // In a region (1.39.27): before the session-auth delivery or any record.
+    if (config.webSearch) this.refuseWebSearchInRegion('delegated webSearch.forceEnabled', config.webSearch);
+    this.assertRegionHost({ address: config.hostAddress, endpoint: config.hostUrl, job: 'session' });
+    if (config.nodeHttpUrl !== undefined) this.assertRegionHost({ address: config.hostAddress, endpoint: config.nodeHttpUrl, job: 'session-auth' });
 
     // FC1.6 session-auth: deliver the authorisation to the node before any local
     // state is written (D5). This awaits the POST and throws on 401 so a rejected
@@ -1537,6 +1633,15 @@ export class SessionManager implements ISessionManager {
     prompt: string,
     options?: PromptOptions
   ): Promise<string> {
+    // The REST route never reads images (node 8.67.2 answers 400): refused before anything, never dropped (1.39.36 I6)
+    if (options?.images && options.images.length > 0) {
+      throw new SDKError(
+        'Image attachments are not supported by sendPrompt() (REST). Use sendPromptStreaming() with options.images instead.',
+        'IMAGES_NOT_SUPPORTED', { retryable: false },
+      );
+    }
+    const maxTokens = requiredMaxTokens(options?.maxTokens);   // null (no limit) refused before anything: REST requires the field (1.39.40)
+    const seed = seedField(options?.seed);   // an invalid seed refused before anything (1.39.42)
     if (!this.initialized) {
       throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
     }
@@ -1547,6 +1652,7 @@ export class SessionManager implements ISessionManager {
     }
 
     this.refuseIfNoLongerActive(sessionId.toString(), session);   // names a settled session's reason (1.39.22)
+    if (this.regionPolicy.regional) this.resolveSearch(session, prompt, options);   // explicit search refused before contact (1.39.27)
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionId.toString(), session, { rest: true });   // 1.39.21 S2; REST: refused by the node only with session-settled-rest (1.39.23 R1)
 
@@ -1565,7 +1671,8 @@ export class SessionManager implements ISessionManager {
       const requestBody = {
         model: session.model,
         prompt: augmentedPrompt,  // Use RAG-augmented prompt
-        max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Allow longer responses for poems, stories, etc.
+        max_tokens: maxTokens,
+        ...seed,
         temperature: options?.temperature ?? 0.7,  // Add temperature for better responses
         // The node's InferenceRequest (handlers.rs): job_id is a u64 (a string fails to parse, 422) and session_id has no
         // camelCase alias; the settled refusal (409) and billing key on them (1.39.23 review)
@@ -1573,6 +1680,7 @@ export class SessionManager implements ISessionManager {
         job_id: Number(session.jobId),
         chain_id: session.chainId,
         ...(options?.thinking ? { thinking: options.thinking } : {}),   // as streamResponse sends it (1.39.23 review)
+        ...this.regionalNoSearch(),
       };
       
       
@@ -1699,12 +1807,21 @@ export class SessionManager implements ISessionManager {
     }
 
     this.refuseIfNoLongerActive(sessionIdStr, session);   // names a settled session's reason (1.39.22)
+    // An unencrypted prompt must carry max_tokens (the node drops it silently otherwise): null refused before contact (1.39.40)
+    if (!session.encryption) requiredMaxTokens(options?.maxTokens);
+    seedField(options?.seed);   // refused before contact: the node would ignore an invalid seed (1.39.42)
+    // Web search, decided on the user's text — never on the RAG documents (1.39.2) — and before any contact: in a storage
+    // region an explicit request is refused here, not after the socket opened (1.39.27).
+    const search = this.resolveSearch(session, prompt, options);
     // Before image routing, which swallows generateImage's errors into the LLM path.
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionIdStr, session);   // 1.39.21 S2
+    // A host without a vision path refuses images (node 8.67.2): refused here first, nothing sent (1.39.36 I2)
+    if (options?.images && options.images.length > 0) await this.refuseImagesIfUnsupported(sessionIdStr, endpoint);
 
-    // Auto-detect image generation intent (like search intent auto-detection)
-    const imageIntent = analyzePromptForImageIntent(prompt);
+    // Auto-detect image generation intent (like search intent auto-detection). imageIntent: false turns it off: a coding
+    // agent's "Render a list of todos" is a prompt, not an image job (1.39.41).
+    const imageIntent = options?.imageIntent === false ? { isImageIntent: false as const } : analyzePromptForImageIntent(prompt);
     if (imageIntent.isImageIntent) {
       console.warn(`[SDK:sendPromptStreaming] Image intent detected, routing to generateImage()`);
       try {
@@ -1721,6 +1838,9 @@ export class SessionManager implements ISessionManager {
         // The settled-session refusals are not an image failure: never fall back to the LLM on them (review round 2)
         const code = (imgErr as any)?.code;
         if (code === 'SESSION_NOT_ACTIVE' || code === 'SESSION_STATUS_UNREADABLE') throw imgErr;
+        // Nor is a host-gate refusal (1.39.37): the list changed or expired since the check above, and falling back
+        // would send the prompt to a host the region no longer allows.
+        if (HOST_GATE_CODES.has(code)) throw imgErr;
         console.warn(`[SDK:sendPromptStreaming] Image generation failed, falling back to LLM:`, imgErr);
       }
     }
@@ -1748,7 +1868,7 @@ export class SessionManager implements ISessionManager {
       if (!this.wsClient || !this.wsClient.isConnected()) {
         // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
         if (this.wsClient) this.markMaySettle(this.wsSessionId);
-        this.wsClient = new WebSocketClient(wsUrl, { chainId: session.chainId });
+        this.wsClient = new WebSocketClient(wsUrl, this.sharedSocketOptions(session));
         // Owned from creation, so ending another session never closes it while it connects (Milestone B review M3)
         this.wsSessionId = sessionIdStr;
         this.watchConnectionIdentity(this.wsClient);
@@ -1797,6 +1917,13 @@ export class SessionManager implements ISessionManager {
           };
           await this.sendEncryptedInit(this.wsClient, config, sessionId, session.jobId);
         }
+        // Before the prompt frame: what the host said at the session's latest acked init (1.39.39) — this call's, or an
+        // earlier one's where the connection keeps the key, or one a vector upload or an image ran. The page's callback
+        // must not be able to stop a prompt.
+        const initInfo = this.getSessionInitInfo(sessionIdStr);
+        if (initInfo && options?.onSessionInit) {
+          try { options.onSessionInit(initInfo); } catch (err) { console.warn('[SessionManager] onSessionInit threw:', err); }
+        }
       } else {
         // Send plaintext session init (opt-out or no encryption manager)
         const signer = (this.paymentManager as any).signer;
@@ -1822,8 +1949,6 @@ export class SessionManager implements ISessionManager {
       // Collect full response
       let fullResponse = '';
 
-      // Web search, decided on the user's text — never on the RAG documents (1.39.2)
-      const search = resolveWebSearch(session.webSearch, prompt, options);
 
       // Set up streaming handler
       if (onToken) {
@@ -1975,7 +2100,7 @@ export class SessionManager implements ISessionManager {
               webSearch: search.enabled,
               maxSearches: search.maxSearches,
               searchQueries: search.queries
-            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens }).catch((err) => {
+            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }).catch((err) => {
               console.error('[SessionManager] Failed to send encrypted message:', err);
               reject(err);
             });
@@ -2004,7 +2129,8 @@ export class SessionManager implements ISessionManager {
           const plaintextRequest: any = {
             model: session.model,
             prompt: augmentedPrompt,  // Use RAG-augmented prompt
-            max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Support comprehensive responses from large models
+            max_tokens: requiredMaxTokens(options?.maxTokens),   // plaintext: the node requires the field (null refused up front, 1.39.40)
+            ...seedField(options?.seed),   // 1.39.42
             temperature: options?.temperature ?? 0.7,
             stream: true
           };
@@ -2121,7 +2247,7 @@ export class SessionManager implements ISessionManager {
             webSearch: search.enabled,
             maxSearches: search.maxSearches,
             searchQueries: search.queries
-          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens });
+          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed });
 
           // Wait for encrypted response (non-streaming) - MUST accumulate chunks!
           let accumulatedResponse = '';  // Accumulate chunks even in non-streaming mode
@@ -2238,7 +2364,8 @@ export class SessionManager implements ISessionManager {
           const plaintextRequestNonStream: any = {
             model: session.model,
             prompt: augmentedPrompt,  // Use RAG-augmented prompt
-            max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Support comprehensive responses from large models
+            max_tokens: requiredMaxTokens(options?.maxTokens),   // plaintext: the node requires the field (null refused up front, 1.39.40)
+            ...seedField(options?.seed),   // 1.39.42
             temperature: options?.temperature ?? 0.7,
             stream: false
           };
@@ -2307,6 +2434,11 @@ export class SessionManager implements ISessionManager {
     } catch (error: any) {
       if (error instanceof ContextLimitError) throw error;
       if (error?.code === 'SESSION_AUTH_DENIED') throw error;   // 8.54.0 vault gate: the caller branches on this code
+      // The host's image refusals (node 8.67.2) under their own codes, from the encrypted and plaintext paths (1.39.36 I3)
+      const imageRefusal = imageInputRefusal(error);
+      if (imageRefusal) throw imageRefusal;
+      // The SDK's own host-gate and region refusals keep their codes (1.39.27)
+      if (HOST_GATE_CODES.has(error?.code) || error?.code === 'WEB_SEARCH_REFUSED_IN_REGION') throw error;
       // 1.39.21: the settled-session refusals reach the caller as themselves (open a new session / retry the read)
       if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_STATUS_UNREADABLE') throw error;
       // The node's SESSION_SETTLED refusal (1.39.22 N2): the encrypted paths reject REQUEST_ERROR with its nodeCode, the
@@ -2348,6 +2480,7 @@ export class SessionManager implements ISessionManager {
     query: string,
     numResults: number = 10
   ): Promise<SearchApiResponse> {
+    this.refuseWebSearchInRegion('webSearch()');   // 1.39.27
     const session = this.getSession(sessionId.toString());
     if (!session) {
       throw new SDKError(`Session ${sessionId} not found`, 'SESSION_NOT_FOUND');
@@ -2383,6 +2516,7 @@ export class SessionManager implements ISessionManager {
     query: string,
     options: { numResults?: number; chainId?: number } = {}
   ): Promise<SearchApiResponse> {
+    this.refuseWebSearchInRegion('searchDirect()');   // 1.39.27
     // Validate query
     if (!query || query.trim().length === 0 || query.length > 500) {
       throw new WebSearchError('Query must be 1-500 characters', 'invalid_query');
@@ -2526,7 +2660,10 @@ export class SessionManager implements ISessionManager {
             responses: [],
             checkpoints: [],
             totalTokens: conversation.metadata.totalTokens || 0,
-            startTime: conversation.metadata.startTime || Date.now()
+            startTime: conversation.metadata.startTime || Date.now(),
+            // Left out before 1.39.40: a failed completion kept this entry with encryption undefined, and a later
+            // sendPromptStreaming then sent PLAINTEXT on an encrypted session. Same rule as its own restore.
+            encryption: conversation.metadata.encryption !== false
           } as SessionState;
 
           // Add to memory for this session
@@ -2564,6 +2701,7 @@ export class SessionManager implements ISessionManager {
       
       // Only this session's shared-socket state (Milestone B D32)
       await this.releaseSharedSocketFor(sessionIdStr);
+      this.sessionInitInfo.delete(sessionIdStr);   // what the host said at its init is not kept past its end (1.39.39)
 
       // Update storage (one locked load-patch-save, so an append still in flight is not overwritten).
       // Non-blocking like endSession's: the session has settled on-chain; the log must not turn that into a throw.
@@ -2604,6 +2742,7 @@ export class SessionManager implements ISessionManager {
 
       // Only this session's shared-socket state (Milestone B D32)
       await this.releaseSharedSocketFor(sessionIdStr);
+      this.sessionInitInfo.delete(sessionIdStr);   // what the host said at its init is not kept past its end (1.39.39)
 
       // Update storage to mark session as ended (non-blocking for fast session teardown)
       if (session?.conversationLog !== false) {
@@ -2617,6 +2756,52 @@ export class SessionManager implements ISessionManager {
         'SESSION_END_ERROR',
         { originalError: error }
       );
+    }
+  }
+
+  /**
+   * End a session the host has not been told about (1.39.29): the session start a job makes (connect, the encrypted
+   * session init, its ack) and then a clean close, with no job frame. The host completes a session whose last
+   * connection closes with nothing in flight, so nothing is billed and the deposit returns. Use it instead of
+   * `endSession` for an adopted or funded session that is being abandoned before its first job.
+   *
+   * Resolves `'closed'`, or `'already-settled'` when the chain or the node has already settled it (no connection).
+   * Refuses with the usual session codes (`SESSION_NOT_FOUND`, `SESSION_NOT_ACTIVE`, `SESSION_JOB_IN_FLIGHT`, …) before
+   * any connection. A failed init throws and leaves the session active, so the call can be retried.
+   */
+  async closeUnsubmittedSession(sessionId: bigint | string): Promise<'closed' | 'already-settled' | 'deferred'> {
+    const sid = String(sessionId);
+    if (!this.sessions.has(sid)) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
+    this.refuseIfJobInFlight(sid);   // a second init would replace a running job's key on a node without the marker
+    this.jobsInFlight.set(sid, 'close');
+    try {
+      // Always a connection of its own, inited and acked here: a shared one may never have been acked, and a connection
+      // the host has no init for completes nothing (review M1).
+      let transport: Awaited<ReturnType<SessionManager['acquireSessionTransport']>>;
+      try {
+        transport = await this.acquireSessionTransport(sid, 'close');   // every job guard, the same init, no adapter
+      } catch (err) {
+        if (this.settledOnChain.has(sid) || this.settledByNode.has(sid)) return 'already-settled';
+        throw err;
+      }
+      try {
+        if (this.settledOnChain.has(sid) || this.settledByNode.has(sid)) return 'already-settled';   // its notice came with the ack
+        // Who else holds the job (node 8.67.1; unknown on older nodes, which keep 'closed'). This instance's own shared,
+        // inited connection to the session is one of them, and the endSession below closes it too (1.39.35 C3).
+        const counts = this.initAckCounts.get(transport.wsClient);
+        const ownShared = this.wsSessionId === sid && this.wsClient !== undefined && this.wsClient !== transport.wsClient
+          && this.sessionKeyClient === this.wsClient && this.wsClient.isConnected();
+        // Ended before the close, so nothing new starts on it; this also closes the session's own shared connection,
+        // which would otherwise hold the host's completion open.
+        await this.endSession(BigInt(sid));
+        // Another connection or work in flight: the host completes when the last one closes, not now.
+        if (counts && (counts.otherConnections - (ownShared ? 1 : 0) > 0 || counts.workInFlight > 0)) return 'deferred';
+        return 'closed';
+      } finally {
+        await transport.wsClient.disconnect();
+      }
+    } finally {
+      this.jobsInFlight.delete(sid);
     }
   }
 
@@ -2844,6 +3029,15 @@ export class SessionManager implements ISessionManager {
           console.warn(`[SDK:encryptedInit:11] Got session_init_ack - init complete`);
           clearTimeout(timeout);
           unsubscribe();
+          // Node 8.67.1 (init-ack-connection-count): who else holds the job, read by closeUnsubmittedSession (1.39.35).
+          const other = data.other_connections, work = data.work_in_flight;
+          if (Number.isInteger(other) && Number.isInteger(work)) {
+            this.initAckCounts.set(ws, { otherConnections: other, workInFlight: work });
+          }
+          // Node 8.67.6 (history-view-counts): how many messages the host holds for the session now. Every ack replaces
+          // the last, so an init that reports nothing reads as unknown, never as an older count or as 0 (1.39.39).
+          const held = countOrUnknown(data.history_messages_held);
+          this.sessionInitInfo.set(sessionId.toString(), { ...(held === undefined ? {} : { historyMessagesHeld: held }), at: Date.now() });
           // Bind the key's lifetime to the connection that carried the init. The
           // node registered it against this connection; a later one has no
           // session for it.
@@ -2943,7 +3137,7 @@ export class SessionManager implements ISessionManager {
     },
     images?: ImageAttachment[],
     thinking?: import('../types').ThinkingMode,
-    sampling?: { temperature?: number; maxTokens?: number }
+    sampling?: { temperature?: number; maxTokens?: number | null; seed?: number }
   ): Promise<void> {
 
     // Validate images before encryption (fail fast)
@@ -2991,7 +3185,8 @@ export class SessionManager implements ISessionManager {
       const structuredPayload: any = {
         prompt: message,
         model: currentSession.model,
-        max_tokens: sampling?.maxTokens ?? LLM_MAX_TOKENS,
+        ...maxTokensField(sampling?.maxTokens),   // null → no field: the node's own default (1.39.40)
+        ...seedField(sampling?.seed),   // 1.39.42 (node 8.67.11)
         temperature: sampling?.temperature ?? 0.7,
         stream: true,
       };
@@ -3244,59 +3439,22 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Resume a session
+   * Refused (1.39.34): the host protocol has no pause. Closing a session's connection makes the host settle it — the
+   * unused deposit is refunded — so a "paused" session could never be resumed, and the old reconnect dialled the host's
+   * wallet address as if it were a host name. Nothing changes and no host is contacted.
+   * @throws SDKError SESSION_PAUSE_UNSUPPORTED (not retryable)
    */
-  async resumeSession(sessionId: bigint): Promise<void> {
-    if (!this.initialized) {
-      throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
-    }
-
-    const session = this.sessions.get(sessionId.toString());
-    if (!session) {
-      throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
-    }
-
-    if (session.status !== 'paused') {
-      throw new SDKError(`Cannot resume session in ${session.status} state`, 'INVALID_STATE');
-    }
-
-    session.status = 'active';
-
-    // Reconnect WebSocket if needed
-    if (!this.wsClient?.isConnected()) {
-      // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
-      if (this.wsClient) this.markMaySettle(this.wsSessionId);
-      this.wsClient = new WebSocketClient(`wss://${session.provider}/ws`);
-      this.wsSessionId = sessionId.toString();   // owned from creation (Milestone B review M3)
-      this.watchConnectionIdentity(this.wsClient);
-      await this.wsClient.connect();
-    }
+  async resumeSession(_sessionId: bigint): Promise<void> {
+    throw pauseUnsupported('resumeSession');
   }
 
   /**
-   * Pause a session
+   * Refused (1.39.34): closing the connection to pause would make the host settle the session (and it closed whichever
+   * session held the shared connection). End a session with `endSession`; keep one open by keeping its connection.
+   * @throws SDKError SESSION_PAUSE_UNSUPPORTED (not retryable)
    */
-  async pauseSession(sessionId: bigint): Promise<void> {
-    if (!this.initialized) {
-      throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
-    }
-
-    const session = this.sessions.get(sessionId.toString());
-    if (!session) {
-      throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
-    }
-
-    if (session.status !== 'active') {
-      throw new SDKError(`Cannot pause session in ${session.status} state`, 'INVALID_STATE');
-    }
-
-    session.status = 'paused';
-
-    // Disconnect WebSocket to save resources
-    if (this.wsClient?.isConnected()) {
-      this.markMaySettle(this.wsSessionId);   // its connection closes (1.39.21)
-      await this.wsClient.disconnect();
-    }
+  async pauseSession(_sessionId: bigint): Promise<void> {
+    throw pauseUnsupported('pauseSession');
   }
 
   /**
@@ -3361,6 +3519,8 @@ export class SessionManager implements ISessionManager {
         'IMAGES_NOT_SUPPORTED'
       );
     }
+    const maxTokens = requiredMaxTokens(options?.maxTokens);   // null (no limit) refused before anything: REST requires the field (1.39.40)
+    const seed = seedField(options?.seed);   // an invalid seed refused before anything (1.39.42)
 
     if (!this.initialized) {
       throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
@@ -3372,6 +3532,7 @@ export class SessionManager implements ISessionManager {
     }
 
     this.refuseIfNoLongerActive(sessionId.toString(), session);   // names a settled session's reason (1.39.22)
+    if (this.regionPolicy.regional) this.resolveSearch(session, prompt, options);   // explicit search refused before contact (1.39.27)
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionId.toString(), session, { rest: true });   // 1.39.21 S2; REST: refused by the node only with session-settled-rest (1.39.23 R1)
 
@@ -3387,14 +3548,16 @@ export class SessionManager implements ISessionManager {
       const requestBody = {
         model: session.model,
         prompt: prompt,
-        max_tokens: options?.maxTokens ?? LLM_MAX_TOKENS,  // Allow longer responses for poems, stories, etc.
+        max_tokens: maxTokens,
+        ...seed,
         temperature: options?.temperature ?? 0.7,  // Add temperature for better responses
         // The node's InferenceRequest (handlers.rs): job_id is a u64 (a string fails to parse, 422) and session_id has no
         // camelCase alias; the settled refusal (409) and billing key on them (1.39.23 review)
         session_id: sessionId.toString(),
         job_id: Number(session.jobId),
         chain_id: session.chainId,
-        ...(options?.thinking ? { thinking: options.thinking } : {})
+        ...(options?.thinking ? { thinking: options.thinking } : {}),
+        ...this.regionalNoSearch(),
       };
       
       const fetchResponse = await fetch(inferenceUrl, {
@@ -3487,9 +3650,16 @@ export class SessionManager implements ISessionManager {
       contextUtilization = (promptTokens + (completionTokens ?? 0)) / contextWindowSize;
     }
 
+    // Node 8.67.6: what the host held for the session and how much of it the model saw. Reported only as a valid pair
+    // (the node sends both or neither); anything else is unknown, never 0 — 0 means the host held nothing (1.39.39).
+    const held = countOrUnknown(usageObj?.history_messages_held);
+    const used = countOrUnknown(usageObj?.history_messages_used);
+    const historyView = held !== undefined && used !== undefined && used <= held
+      ? { historyMessagesHeld: held, historyMessagesUsed: used } : {};
+
     const usage: TokenUsageInfo = {
       llmTokens, vlmTokens, imageGenTokens: 0, totalTokens,
-      promptTokens, contextWindowSize, contextUtilization, finishReason
+      promptTokens, contextWindowSize, contextUtilization, finishReason, ...historyView
     };
 
     session.totalTokens += totalTokens;
@@ -3508,6 +3678,19 @@ export class SessionManager implements ISessionManager {
     }
 
     return usage;
+  }
+
+  /**
+   * What the host said at this session's last acked init (1.39.39): how many messages it holds for the session
+   * (`historyMessagesHeld`; undefined = unknown, an older node) and when the ack arrived. Undefined when no init has
+   * been acked for the session in this SDK instance, and after the session is ended. In place before the prompt frame
+   * is sent. Any init updates it: a prompt's, a vector upload's, an image's, a job's on its own connection. On a host
+   * that keeps the key for the connection there is one init per connection, so read `at`: the counts on each reply
+   * (TokenUsageInfo) are the current ones.
+   */
+  getSessionInitInfo(sessionId: bigint | string): SessionInitInfo | undefined {
+    const info = this.sessionInitInfo.get(sessionId.toString());
+    return info ? { ...info } : undefined;
   }
 
   /**
@@ -3559,6 +3742,8 @@ export class SessionManager implements ISessionManager {
     this.settledOnChain.clear();
     this.settledByNode.clear();
     this.lastGatedAt.clear();
+    this.imageInputBySession.clear();
+    this.sessionInitInfo.clear();
     if (this.wsClient?.isConnected()) {
       this.wsClient.disconnect();
     }
@@ -3612,7 +3797,7 @@ export class SessionManager implements ISessionManager {
     if (!this.wsClient || !this.wsClient.isConnected()) {
       // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
       if (this.wsClient) this.markMaySettle(this.wsSessionId);
-      this.wsClient = new WebSocketClient(wsUrl, { chainId: session.chainId });
+      this.wsClient = new WebSocketClient(wsUrl, this.sharedSocketOptions(session));
       this.wsSessionId = sessionId;   // owned from creation (Milestone B review M3)
       this.watchConnectionIdentity(this.wsClient);
       await this.wsClient.connect();
@@ -3785,6 +3970,7 @@ export class SessionManager implements ISessionManager {
       throw new SDKError(`Session ${sessionId} not found`, 'SESSION_NOT_FOUND');
     }
     this.refuseIfNoLongerActive(sessionId, session);   // names a settled session's reason (1.39.22)
+    this.assertRegionHost({ address: session.provider, endpoint: session.endpoint, job: 'vectors' });   // 1.39.27
 
     // Validate WebSocket connection
     if (!this.wsClient) {
@@ -4476,7 +4662,7 @@ export class SessionManager implements ISessionManager {
         userPrivateKey
       );
     } catch (error: any) {
-      if (error instanceof SDKError && error.code === 'SESSION_ENDPOINT_MISSING') throw error;   // F4: typed, as thrown
+      if (error instanceof SDKError && (error.code === 'SESSION_ENDPOINT_MISSING' || HOST_GATE_CODES.has(error.code))) throw error;   // F4: typed, as thrown (+ host gates, 1.39.27)
       // Convert to SDKError if not already
       if (error.message?.startsWith('SESSION_NOT_FOUND')) {
         throw new SDKError(error.message, 'SESSION_NOT_FOUND');
@@ -4641,7 +4827,7 @@ export class SessionManager implements ISessionManager {
       try {
         // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
         if (this.wsClient) this.markMaySettle(this.wsSessionId);
-        this.wsClient = new WebSocketClient(wsUrl, { chainId: session.chainId });
+        this.wsClient = new WebSocketClient(wsUrl, this.sharedSocketOptions(session));
         this.wsSessionId = sessionId;   // owned from creation (Milestone B review M3)
         this.watchConnectionIdentity(this.wsClient);
         console.warn(`[SDK:generateImage:10] WebSocket created, calling connect()...`);
@@ -4770,6 +4956,36 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  /** The storage region's host gate (1.39.27), installed by FabstirSDKCore for its region. */
+  setRegionPolicy(policy: RegionPolicy): void {
+    this.regionPolicy = policy;
+  }
+
+  getRegionPolicy(): RegionPolicy {
+    return this.regionPolicy;
+  }
+
+  /** Refuse unless the region allows this host (address listed; URL at its listed origin) — REGION_HOST_NOT_ALLOWED. The
+   *  endpoint transform's output for a listed origin is accepted (it is how this SDK reaches that host). */
+  assertRegionHost(target: { address?: string; endpoint?: string; job: string }): void {
+    this.regionPolicy.assertHost(target, this.endpointTransform);
+  }
+
+  /** Whether a prompt searches, decided on the user's text and the storage region (1.39.27: off, explicit refused). */
+  private resolveSearch(session: { webSearch?: SessionState['webSearch'] }, prompt: string, options?: PromptOptions) {
+    return resolveWebSearch(session.webSearch, prompt, options, this.regionPolicy.region);
+  }
+
+  /** The REST body's search fields in a region: none, said explicitly (the node also searches on its own text match). */
+  private regionalNoSearch(): { web_search?: false; max_searches?: 0 } {
+    return this.regionPolicy.regional ? { web_search: false, max_searches: 0 } : {};
+  }
+
+  /** In a region, web search is refused (it sends prompt text to a provider outside the region). */
+  private refuseWebSearchInRegion(where: string, config?: { forceEnabled?: boolean }): void {
+    if (this.regionPolicy.regional && (config === undefined || config.forceEnabled)) throw webSearchRefusedInRegion(this.regionPolicy.region, where);
+  }
+
   /** How the SDK reads a session job on chain for the transcode wait: the read provider's path, never the wallet's (1.39.18). */
   setSessionJobReader(reader: NonNullable<SessionManager['sessionJobReader']>): void {
     this.sessionJobReader = reader;
@@ -4790,6 +5006,7 @@ export class SessionManager implements ISessionManager {
     if (known !== undefined && !fresh) return known;
     const session = this.sessions.get(sessionId);
     if (!session?.endpoint?.trim()) return false;   // the caller's own guard reports SESSION_ENDPOINT_MISSING
+    this.assertRegionHost({ address: session.provider, endpoint: session.endpoint, job: 'probe' });   // 1.39.27, as every gate
     try {
       const httpUrl = session.endpoint.trim()
         .replace(/^(wss?|https?):\/\//i, (_m, scheme: string) => `${{ ws: 'http', wss: 'https' }[scheme.toLowerCase()] ?? scheme.toLowerCase()}://`)
@@ -4894,6 +5111,8 @@ export class SessionManager implements ISessionManager {
     if (!session.endpoint?.trim()) {
       throw new SDKError(`Session ${sessionId} has no endpoint`, 'SESSION_ENDPOINT_MISSING');
     }
+    // Every record-based path reaches its host through here: the region's gate too (1.39.27).
+    this.assertRegionHost({ address: session.provider, endpoint: session.endpoint, job: 'session' });
     return session.endpoint;
   }
 
@@ -4916,7 +5135,7 @@ export class SessionManager implements ISessionManager {
    * shared `sessionKey`/`messageIndex` around a dedicated init — are exactly the parts a
    * copy gets subtly wrong.
    */
-  private async acquireSessionTransport(sessionId: string, mode: 'job' | 'fetch' = 'job'): Promise<{
+  private async acquireSessionTransport(sessionId: string, mode: 'job' | 'fetch' | 'close' = 'job'): Promise<{
     wsClient: WebSocketClient;
     sessionKey: Uint8Array;
     messageIndexRef: { value: number };
@@ -4929,7 +5148,8 @@ export class SessionManager implements ISessionManager {
     const session = this.sessions.get(sessionId);
     if (!session) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
     // A result fetch works on a session the caller ended or the node completed (1.39.15 H3).
-    if (mode === 'job') this.refuseIfNoLongerActive(sessionId, session);   // carries details.status (1.39.21)
+    // 'close' (closeUnsubmittedSession, 1.39.29) keeps every job guard, always opens its own socket, and sends no adapter.
+    if (mode !== 'fetch') this.refuseIfNoLongerActive(sessionId, session);   // carries details.status (1.39.21)
     if (!this.encryptionManager) throw new SDKError('EncryptionManager not available', 'ENCRYPTION_NOT_AVAILABLE');
 
     const endpoint = this.requireEndpoint(session, sessionId);
@@ -4946,7 +5166,7 @@ export class SessionManager implements ISessionManager {
     // The entry must also be the key the LAST shared init minted: a session-switch teardown clears
     // `sessionKey` but leaves the old entry, and a fresh socket restarts at generation 1.
     // A shared init in flight has already written its new key, before the node has it (Milestone B round 2).
-    if (mode === 'job') {
+    if (mode !== 'fetch') {
       // 1.39.21 S2, before any socket or frame, and BEFORE the init-chain wait: an init queued during the chain read would
       // otherwise sit between the wait and the reuse check below (settled-guard review round 3).
       await this.refuseIfSettledOnChain(sessionId, session);
@@ -4965,7 +5185,7 @@ export class SessionManager implements ISessionManager {
       // frames are not re-delivered. A FAILED init must leave nothing behind — no open socket with a
       // 30 s heartbeat, no background reconnect loop — and the init itself touches no shared state (E1).
       // 1.39.22 N3: a new connection on a notice node is read first (a node restart forgets what it settled)
-      if (mode === 'job' && this.settledNoticeNodes.get(sessionId) === true) {
+      if (mode !== 'fetch' && this.settledNoticeNodes.get(sessionId) === true) {
         this.markMaySettle(sessionId);
         await this.refuseIfSettledOnChain(sessionId, session);
       }
@@ -4978,8 +5198,8 @@ export class SessionManager implements ISessionManager {
           endpoint, encryption: true,
           // E.3: a job's re-init MUST re-send it. A result fetch's must NOT (1.39.16): the node stages the adapter
           // after the ack (up to 300 s, re-fetched from S5) and the fetch frame waits behind it; a fetch never prompts.
-          lora: mode === 'fetch' ? undefined : session.lora,
-          onServeBackError: mode === 'fetch' ? undefined : session.onServeBackError,
+          lora: mode === 'job' ? session.lora : undefined,
+          onServeBackError: mode === 'job' ? session.onServeBackError : undefined,
         // Deliberately partial: sendEncryptedInit reads only this subset, and the required
         // pricing/proof fields are meaningless for a re-init on an already-funded session. The
         // cast was always hiding that; the double cast only stops TS's overlap heuristic from
@@ -4989,7 +5209,7 @@ export class SessionManager implements ISessionManager {
         if (!sessionKey) throw new SDKError('Session key not available after init', 'SESSION_KEY_NOT_AVAILABLE');
       } catch (err) {
         await wsClient.disconnect().catch(() => {});   // cleanup only — the init failure is what surfaces
-        if (mode === 'job') this.markMaySettle(sessionId);   // the node may have registered the job (1.39.21)
+        if (mode !== 'fetch') this.markMaySettle(sessionId);   // the node may have registered the job (1.39.21)
         throw err;
       }
       messageIndexRef = { value: 0 };
@@ -5233,6 +5453,7 @@ export class SessionManager implements ISessionManager {
     prompt: string,
     options?: ImageGenerationOptions
   ): Promise<ImageGenerationResult> {
+    this.assertRegionHost({ endpoint: hostUrl, job: 'image' });   // 1.39.27
     return generateImageHttp(hostUrl, prompt, options);
   }
 

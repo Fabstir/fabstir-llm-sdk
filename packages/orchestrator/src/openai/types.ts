@@ -18,6 +18,9 @@ export interface OpenAIChatMessage {
   name?: string;
   tool_calls?: OpenAIToolCall[];
   tool_call_id?: string;
+  /** The model's reasoning on an earlier assistant turn, as clients send it back (0.9.3: replayed in <think>). */
+  reasoning_content?: string | null;
+  reasoning?: string | null;
 }
 
 export interface OpenAITool {
@@ -30,11 +33,17 @@ export interface OpenAIChatRequest {
   messages: OpenAIChatMessage[];
   tools?: OpenAITool[];
   max_tokens?: number;
+  /** OpenAI's current name for the limit; some clients (OpenCode 2.x, `compatibility.maxTokensField`) send it instead. */
+  max_completion_tokens?: number;
   temperature?: number;
   top_p?: number;
   stream?: boolean;
   stop?: string | string[];
   tool_choice?: string | object;
+  /** The sampling seed, passed through (0.9.4). */
+  seed?: number;
+  /** OpenAI's web-search request on chat completions: its presence asks for web search (0.9.3 F3). */
+  web_search_options?: object;
 }
 
 export interface OpenAIChatCompletionChunk {

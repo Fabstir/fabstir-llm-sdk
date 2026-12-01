@@ -78,10 +78,10 @@ describe('chat completions streaming (4.3)', () => {
     let capturedSignal: AbortSignal | undefined;
     streamImpl = (onToken, opts) => { capturedSignal = opts?.signal; return new Promise<string>(() => {}); }; // never resolves
     const req = streamReq();
-    const res = streamRes();
+    const res = Object.assign(new EventEmitter(), streamRes()); // express's response: 'close' when the client goes
     const p = handler.handle(req as any, res);
     await new Promise(r => setTimeout(r, 10));
-    req.emit('close');
+    res.emit('close');
     await new Promise(r => setTimeout(r, 10));
     expect(capturedSignal?.aborted).toBe(true);
     void p;

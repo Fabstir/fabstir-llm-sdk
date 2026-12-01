@@ -15,6 +15,8 @@ import { DelegateControlPlane } from '../delegate/control-plane';
 import { loadOrCreateDelegateKey, defaultDelegateKeyPath } from '../delegate/delegate-key';
 import { buildSmartDelegate } from '../delegate/smart-account';
 import { openShellProfileFromArgs } from '../openshell/profile';
+import { openCodeConfigFromArgs } from '../opencode/config';
+import { parseToolFormat, ToolFormatSetting } from '../openai/converter';
 
 /** CDP base-sepolia 4337 endpoint (the one chat uses) — the zero-config bundler/paymaster default. */
 export const CDP_BASE_SEPOLIA_RPC = 'https://api.developer.coinbase.com/rpc/v1/base-sepolia';
@@ -99,11 +101,20 @@ export async function buildDelegateContext(opts: {
   return { signer: delegate.wallet, address: delegate.address, gasless: false };
 }
 
+/**
+ * Subcommands that print a file and exit, with no key, SDK or network: the OpenShell provider profile (0.8.0) and an
+ * opencode.json for the daemon (0.9.0 C1).
+ */
+const PRINT_COMMANDS: Record<string, (args: readonly string[], env: NodeJS.ProcessEnv) => string> = {
+  'openshell-profile': openShellProfileFromArgs,
+  'opencode-config': (args, env) => openCodeConfigFromArgs(args, env, (note) => console.error(note)), // notes → stderr
+};
+
 export async function runCLI(argv: string[]): Promise<void> {
-  // `openshell-profile` prints the OpenShell provider profile and exits: no key, SDK or network (0.8.0).
-  if (argv[2] === 'openshell-profile') {
+  const print = Object.hasOwn(PRINT_COMMANDS, argv[2] ?? '') ? PRINT_COMMANDS[argv[2]] : undefined;
+  if (print) {
     try {
-      process.stdout.write(openShellProfileFromArgs(argv.slice(3), process.env));
+      process.stdout.write(print(argv.slice(3), process.env));
     } catch (err: any) {
       console.error(err?.message ?? String(err));
       process.exit(1);
@@ -126,6 +137,15 @@ export async function runCLI(argv: string[]): Promise<void> {
     process.exit(1);
     return;
   }
+  // FABSTIR_TOOL_FORMAT: the call format the model is told to use (0.9.2 T2). Refused here if invalid, before any key use.
+  let toolFormat: ToolFormatSetting;
+  try {
+    toolFormat = parseToolFormat(process.env.FABSTIR_TOOL_FORMAT);
+  } catch (err: any) {
+    console.error(err?.message ?? String(err));
+    process.exit(1);
+    return;
+  }
   // An older sdk-core would fund the pinned host and then talk to localhost: refuse rather than run on it.
   if (host !== undefined && (SDK_CAPABILITIES as Record<string, unknown> | undefined)?.hostEndpointFromRegistry !== true) {
     console.error('FABSTIR_HOST needs @fabstir/sdk-core >= 1.39.10 (SDK_CAPABILITIES.hostEndpointFromRegistry); the installed sdk-core lacks it');
@@ -144,6 +164,10 @@ export async function runCLI(argv: string[]): Promise<void> {
   const chain = ChainRegistry.getChain(chainId as ChainId);
   const rpcUrl = process.env.FABSTIR_RPC_URL ?? chain.rpcUrl;
 
+  // A storage region (sdk-core 1.39.27): its storage registers through the app backend (FABSTIR_S5_AUTH_API), and a
+  // delegate signer needs the base seed (FABSTIR_S5_SEED) — a region never uses the address-derived identity.
+  const storageRegion = process.env.FABSTIR_STORAGE_REGION;
+  const regional = storageRegion !== undefined && storageRegion !== 'global';
   const sdk = new FabstirSDKCore({
     chainId,
     rpcUrl,
@@ -151,6 +175,8 @@ export async function runCLI(argv: string[]): Promise<void> {
     // Delegate/coding-agent daemon proxies chat — no S5 persistence/RAG needed.
     // (orchestrate/A2A paths keep S5 for conversation/RAG features.)
     skipS5: !!payer,
+    ...(storageRegion !== undefined ? { storageRegion } : {}),
+    ...(regional ? { s5Config: { authApiUrl: process.env.FABSTIR_S5_AUTH_API, seedPhrase: process.env.FABSTIR_S5_SEED } } : {}),
   } as any);
 
   // Build the delegate (legacy EOA or, on FABSTIR_GASLESS=1, a SimpleAccount AASigner)
@@ -246,8 +272,15 @@ export async function runCLI(argv: string[]): Promise<void> {
     };
     const openai = new OpenAIServer({
       pool, modelRouter, gate,
-      config: { chainId, depositAmount: sessionDeposit, paymentToken, imageModel: fallbackModel, defaultModel: fallbackModel },
+      config: {
+        chainId, depositAmount: sessionDeposit, paymentToken, imageModel: fallbackModel, defaultModel: fallbackModel,
+        aliases: { deep: deepModel, fast: fastModel }, // `deep` / `fast` in the model field (0.9.0 A1)
+        traceDir: process.env.FABSTIR_OPENAI_TRACE || undefined, // raw completions to disk, opt-in (0.9.0 X1)
+        toolFormat, // FABSTIR_TOOL_FORMAT (0.9.2 T2)
+        storageRegion, // FABSTIR_STORAGE_REGION: web search refused 400 up front in a region (0.9.3 F6)
+      },
     });
+    if (process.env.FABSTIR_OPENAI_TRACE) console.log(`Tracing raw completions to ${process.env.FABSTIR_OPENAI_TRACE} (FABSTIR_OPENAI_TRACE)`);
     new DelegateControlPlane({ sdk, delegateAddress: delegate!.address, chainId, initialPayer: payer }).mount(openai.app);
     await openai.start(openaiPort, bindHost);
     console.log(`OpenAI delegate daemon on http://${bindHost}:${openaiPort} (delegate ${delegate!.address}; host ${host ?? 'AUTO'})`);

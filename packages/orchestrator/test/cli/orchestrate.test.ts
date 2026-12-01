@@ -196,6 +196,23 @@ describe('CLI', () => {
     exitSpy.mockRestore();
   });
 
+  // 0.9.2 T2: FABSTIR_TOOL_FORMAT is json or function; anything else is refused before anything starts.
+  it('T2: an FABSTIR_TOOL_FORMAT that is not json / function is refused before anything starts', async () => {
+    process.env.FABSTIR_TOOL_FORMAT = 'qwen';
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {}) as any);
+    try {
+      await runCLI(['node', 'orchestrate', 'test']);
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('FABSTIR_TOOL_FORMAT'));
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(mockAuthenticate).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.FABSTIR_TOOL_FORMAT;
+      consoleSpy.mockRestore();
+      exitSpy.mockRestore();
+    }
+  });
+
   // 0.8.0 round 1 (G2): FABSTIR_HOST on an sdk-core without hostEndpointFromRegistry would fund the pinned host and talk
   // to localhost — refused at start-up.
   it('P4: FABSTIR_HOST with an sdk-core that lacks hostEndpointFromRegistry is refused before anything starts', async () => {

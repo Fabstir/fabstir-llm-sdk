@@ -20,6 +20,8 @@ export interface WebSocketOptions {
   reconnectInterval?: number;
   maxReconnectAttempts?: number;
   heartbeatInterval?: number;
+  /** Asked before each automatic reconnect attempt; false ends the attempts (the caller's policy on the host). */
+  shouldReconnect?: () => boolean;
 }
 
 export class WebSocketClient {
@@ -168,7 +170,8 @@ export class WebSocketClient {
    */
   async sendWithoutResponse(message: WebSocketMessage): Promise<void> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      if (this.options.reconnect) {
+      // Not where the caller no longer allows this host: as with reconnect off, the send fails and opens nothing.
+      if (this.options.reconnect && (!this.options.shouldReconnect || this.options.shouldReconnect())) {
         // Queue message for sending after reconnection
         this.messageQueue.push(message);
 
@@ -205,7 +208,8 @@ export class WebSocketClient {
    */
   async sendMessage(message: WebSocketMessage): Promise<string> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      if (this.options.reconnect) {
+      // Not where the caller no longer allows this host: as with reconnect off, the send fails and opens nothing.
+      if (this.options.reconnect && (!this.options.shouldReconnect || this.options.shouldReconnect())) {
         // Queue message for sending after reconnection
         this.messageQueue.push(message);
 
@@ -417,6 +421,12 @@ export class WebSocketClient {
       await new Promise(resolve => 
         setTimeout(resolve, this.options.reconnectInterval)
       );
+
+      // The caller no longer allows this host (a storage region's list changed or expired): no new connection.
+      if (this.options.shouldReconnect && !this.options.shouldReconnect()) {
+        this.isReconnecting = false;
+        return;
+      }
       
       try {
         await this.connect();

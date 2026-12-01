@@ -52,6 +52,10 @@ RUN sed -i 's/--external:assert/--external:assert --external:@s5-dev\/s5js --ext
     sed -i 's/--external:@base-org\/account/--external:@base-org\/account --external:@s5-dev\/s5js --external:events/g' package.json
 
 # 2. Build SDK core (dependency of host-cli)
+# The UK host list's signing address is built in, never written in source (sdk-core 1.39.37). .env.test is not in
+# this image, so pass it: --build-arg REGION_HOST_LIST_SIGNER_UK=<address>. Without it the SDK build refuses.
+ARG REGION_HOST_LIST_SIGNER_UK
+ENV REGION_HOST_LIST_SIGNER_UK=${REGION_HOST_LIST_SIGNER_UK}
 RUN pnpm run build
 
 # 3. Build host-cli

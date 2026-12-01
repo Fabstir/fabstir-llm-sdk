@@ -21,7 +21,8 @@ import type {
   TranscodeOrphanedSession,
 } from '../types/transcode.types';
 import type { IHostSelectionService } from '../interfaces/IHostSelectionService';
-import { TranscodeError } from '../errors/transcode-errors';
+import { TranscodeError, type TranscodeErrorCode } from '../errors/transcode-errors';
+import { REGION_GATE_CODES } from '../utils/region-policy';
 import { fetchTranscodeCapacity } from '../utils/transcode-capacity';
 import { HostSelectionMode } from '../types/settings.types';
 import { computeTranscodeModelId, estimateTranscodeUnits, billingUnitsToTokens, tokensToUsdc, transcodeSessionDuration, isEncryptedTranscode, isCapabilityCid, TRANSCODE_MAX_RELEASABLE_RATE_SECONDS } from '../utils/transcode-utils';
@@ -88,6 +89,15 @@ export class TranscodeManager implements ITranscodeManager {
       throw new TranscodeError(`sourceCid must name its storage network, e.g. s5://<cid>, got ${sourceCid}`, 'TRANSCODE_FAILED', undefined,
         { reason: 'SOURCE_CID_NO_NETWORK' });
     }
+    // The storage region's hosts only (1.39.27): none listed refuses before any ranking or probe —
+    // first, as in LTX and training.
+    const region = this.sessionManager.getRegionPolicy?.();
+    try {
+      region?.assertOpen('transcode');
+    } catch (e: any) {
+      if (!REGION_GATE_CODES.has(e?.code)) throw e;   // only the region's refusals are relabelled, each under its own code
+      throw new TranscodeError(e.message, e.code, undefined, e.details);
+    }
     // The host running an encrypted job sees its keys: only allowlisted hosts are considered, and none configured refuses
     // (1.39.18 K5). SessionManager.submitTranscode enforces it again for every path; this keeps a refused host unfunded.
     let allowed: Set<string> | undefined;
@@ -133,7 +143,14 @@ export class TranscodeManager implements ITranscodeManager {
         await new Promise(r => setTimeout(r, retryDelay));
       }
 
-      const candidates = allowed ? ranked.filter(({ host }) => allowed!.has(String(host.address).toLowerCase())) : ranked;
+      const confidential = allowed ? ranked.filter(({ host }) => allowed!.has(String(host.address).toLowerCase())) : ranked;
+      // Outside the region: never probed, never funded (1.39.27).
+      const candidates = region ? confidential.filter(({ host }) => region.allows({ address: host.address, endpoint: host.apiUrl })) : confidential;
+      if (region?.restricted && candidates.length === 0 && confidential.length > 0) {
+        const none = region.noneListed('transcode', "no host on this region's list serves this model");   // or: no usable list (1.39.37)
+        // In a later round sessions may already be funded: they travel with this refusal as with every other outcome.
+        throw withOrphanedSessions(new TranscodeError(none.message, none.code as TranscodeErrorCode, undefined, none.details), orphaned, '');
+      }
       if (allowed && candidates.length === 0) {
         throw new TranscodeError('No host on confidentialHosts serves this model', 'CONFIDENTIAL_HOST_NOT_ALLOWED', undefined,
           { reason: 'HOST_NOT_ALLOWED', job: 'transcode' });
@@ -142,6 +159,15 @@ export class TranscodeManager implements ITranscodeManager {
       let attempts = 0;
       for (const { host } of candidates) {
         if (attempts >= maxRetries) break;
+        // The region's list is read again before each candidate is contacted (1.39.37): it can change or expire while an
+        // earlier one is tried. A host no longer listed is passed over; with no usable list the job is refused.
+        try {
+          region?.assertHost({ address: host.address, endpoint: host.apiUrl, job: 'transcode' });
+        } catch (e: any) {
+          if (e?.code === 'REGION_HOST_NOT_ALLOWED') { skippedOther++; continue; }
+          if (!REGION_GATE_CODES.has(e?.code)) throw e;
+          throw withOrphanedSessions(new TranscodeError(e.message, e.code, undefined, e.details), orphaned, host.address);
+        }
         if (needsUncappedFinalWait && !(await this.hasFeatureFlag(host.apiUrl, 'transcode-final-wait-uncapped'))) {
           console.log(`[TranscodeManager] Skipping ${host.address}: its final claim cannot wait long enough for this source`);
           skippedForFinalWait++;
@@ -204,7 +230,12 @@ export class TranscodeManager implements ITranscodeManager {
             skippedOther++;
             continue;
           }
-          throw withOrphanedSessions(err, orphaned, host.address);
+          // A region refusal raised inside the session start or the submit (the list changed since the check above)
+          // is this manager's error type too, under its own code (1.39.37).
+          const coded = err as { code?: string; message?: string; details?: unknown };
+          const relayed = !(err instanceof TranscodeError) && REGION_GATE_CODES.has(coded?.code as string)
+            ? new TranscodeError(String(coded.message), coded.code as TranscodeErrorCode, host.address, coded.details) : err;
+          throw withOrphanedSessions(relayed, orphaned, host.address);
         }
       }
     }
@@ -226,6 +257,13 @@ export class TranscodeManager implements ITranscodeManager {
     formatSpecHash: string;
     formatSpecCID: string;
   }> {
+    // The storage region's hosts only (1.39.27): refused before the spec upload and any chain read.
+    try {
+      this.sessionManager.assertRegionHost?.({ address: params.hostAddress, job: 'transcode' });
+    } catch (e: any) {
+      if (!REGION_GATE_CODES.has(e?.code)) throw e;   // only the region's refusals are relabelled, each under its own code
+      throw new TranscodeError(e.message, e.code, undefined, e.details);
+    }
     const modelId = computeTranscodeModelId(params.mediaFormats);
 
     // Everything that can fail comes before the funding — the estimate (a malformed format throws), then the spec
@@ -461,6 +499,13 @@ export class TranscodeManager implements ITranscodeManager {
   }
 
   private async hasFeatureFlag(hostUrl: string, flag: string): Promise<boolean> {
+    try {
+      // Through the SessionManager, so its endpoint transform is accepted too (1.39.27: refused, not "false")
+      this.sessionManager.assertRegionHost?.({ endpoint: hostUrl, job: 'probe' });
+    } catch (e: any) {
+      if (!REGION_GATE_CODES.has(e?.code)) throw e;   // only the region's refusals are relabelled, each under its own code
+      throw new TranscodeError(e.message, e.code, undefined, e.details);
+    }
     try {
       const res = await fetch(`${hostUrl}/v1/version`);
       if (!res.ok) return false;

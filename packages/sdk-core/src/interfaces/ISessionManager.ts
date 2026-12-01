@@ -6,7 +6,7 @@
  * Browser-compatible session management
  */
 
-import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, CheckpointQueryOptions, PromptOptions, TokenUsageInfo, ContextInfo } from '../types';
+import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, CheckpointQueryOptions, PromptOptions, TokenUsageInfo, ContextInfo, SessionInitInfo } from '../types';
 import type { SearchApiResponse } from '../types/web-search.types';
 import type { BlockchainRecoveredConversation } from '../utils/checkpoint-blockchain';
 import type { ImageGenerationOptions, ImageGenerationResult } from '../types/image-generation.types';
@@ -70,12 +70,12 @@ export interface ISessionManager {
   getActiveSessions(userAddress: string): Promise<SessionJob[]>;
   
   /**
-   * Resume a session
+   * Refused since 1.39.34 (SESSION_PAUSE_UNSUPPORTED): the host protocol has no pause.
    */
   resumeSession(sessionId: bigint): Promise<void>;
   
   /**
-   * Pause a session
+   * Refused since 1.39.34 (SESSION_PAUSE_UNSUPPORTED): closing the connection would make the host settle the session.
    */
   pauseSession(sessionId: bigint): Promise<void>;
   
@@ -114,6 +114,12 @@ export interface ISessionManager {
   getLastTokenUsage(sessionId: bigint): TokenUsageInfo | undefined;
 
   /**
+   * What the host said at the session's last acked init (1.39.39): the messages it holds for the session
+   * (historyMessagesHeld; undefined = unknown) and when. Undefined before any init is acked.
+   */
+  getSessionInitInfo(sessionId: bigint | string): SessionInitInfo | undefined;
+
+  /**
    * Get context window utilization info for a session.
    * Returns null if no prompt has been sent yet.
    */
@@ -123,6 +129,12 @@ export interface ISessionManager {
    * End a session cleanly (user-initiated)
    */
   endSession(sessionId: bigint): Promise<void>;
+
+  /**
+   * End a session the host has not been told about (1.39.29): the encrypted session start a job makes, then a clean
+   * close with no job frame, so the host completes it with nothing billed. `'already-settled'` when it already was.
+   */
+  closeUnsubmittedSession(sessionId: bigint | string): Promise<'closed' | 'already-settled' | 'deferred'>;
 
   /**
    * The shared connection's generation (changes on every reconnect); `undefined` with no shared connection.

@@ -42,17 +42,23 @@ export class SessionAdapter {
     systemPrompt?: string,
     onToken?: (token: string) => void,
     options?: PromptOptions,
-  ): Promise<{ response: string; tokensUsed: number }> {
+  ): Promise<{ response: string; tokensUsed: number; finishReason?: string }> {
     const sessionManager = this.sdk.getSessionManager();
     const combinedPrompt = systemPrompt
       ? `System: ${systemPrompt}\n\n${prompt}`
       : prompt;
 
     let tokensUsed = 0;
+    // The node's stream_end reason ('stop' | 'length' | 'cancelled'); undefined when the node did not say (0.9.0 F3a).
+    let finishReason: string | undefined;
     const enrichedOptions: PromptOptions = {
+      // The orchestrator generates images only through generateImage: a prompt starting "Render …" or "Draw …" is a
+      // prompt, never an image job, unless the caller asks (sdk-core 1.39.41; 0.9.3).
+      imageIntent: false,
       ...options,
-      onTokenUsage: (usage: { totalTokens: number }) => {
+      onTokenUsage: (usage: { totalTokens: number; finishReason?: string }) => {
         tokensUsed = usage.totalTokens;
+        finishReason = usage.finishReason;
         options?.onTokenUsage?.(usage);
       },
     };
@@ -68,7 +74,7 @@ export class SessionAdapter {
       tokensUsed = Math.ceil(response.length / 4);
     }
 
-    return { response, tokensUsed };
+    return { response, tokensUsed, finishReason };
   }
 
   async endSession(sessionId: bigint): Promise<void> {

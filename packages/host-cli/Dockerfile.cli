@@ -56,6 +56,9 @@ RUN pnpm install --ignore-scripts
 # Build sdk-core
 WORKDIR /build/packages/sdk-core
 RUN sed -i 's/--external:assert/--external:assert --external:@s5-dev\/s5js --external:@fabstir\/llm-auth/' package.json
+# The UK host list's signing address is built in (sdk-core 1.39.37): --build-arg REGION_HOST_LIST_SIGNER_UK=<address>.
+ARG REGION_HOST_LIST_SIGNER_UK
+ENV REGION_HOST_LIST_SIGNER_UK=${REGION_HOST_LIST_SIGNER_UK}
 RUN pnpm run build
 
 # Build host-cli

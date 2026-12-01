@@ -114,6 +114,33 @@ describe('SessionAdapter', () => {
     expect(result.tokensUsed).toBe(42);
   });
 
+  // 0.9.0 (IMPLEMENTATION-ORCHESTRATOR-OPENAI-DAEMON F3a): the node's finish reason reaches the caller.
+  it('L1: sendPrompt returns the finishReason from onTokenUsage and still calls the caller\'s onTokenUsage', async () => {
+    sdk._sessionManager.sendPromptStreaming.mockImplementation(
+      async (_sid: bigint, _p: string, _onToken: any, options: any) => {
+        options?.onTokenUsage?.({ totalTokens: 80, finishReason: 'length' });
+        return 'cut mid sent';
+      },
+    );
+    const own = vi.fn();
+    const result = await adapter.sendPrompt(1n, 'Hello', undefined, undefined, { onTokenUsage: own });
+    expect(result.finishReason).toBe('length');
+    expect(own).toHaveBeenCalledWith(expect.objectContaining({ finishReason: 'length' }));
+    sdk._sessionManager.sendPromptStreaming.mockResolvedValue('no usage');
+    expect((await adapter.sendPrompt(1n, 'Hello')).finishReason).toBeUndefined();
+  });
+
+  // 0.9.3 (IMPLEMENTATION-ORCHESTRATOR-OPENAI-DAEMON Addendum 3, review round 2): a sub-task that starts "Render …" is a
+  // prompt, never an image job; the orchestrator generates images only through generateImage.
+  it('F5: sendPrompt sends imageIntent: false unless the caller says otherwise', async () => {
+    let seen: any;
+    sdk._sessionManager.sendPromptStreaming.mockImplementation(async (_s: bigint, _p: string, _t: any, options: any) => { seen = options; return 'ok'; });
+    await adapter.sendPrompt(1n, 'Render the results table');
+    expect(seen.imageIntent).toBe(false);
+    await adapter.sendPrompt(1n, 'x', undefined, undefined, { imageIntent: true });
+    expect(seen.imageIntent).toBe(true);
+  });
+
   // 0.8.0 (IMPLEMENTATION-ORCHESTRATOR-OPENSHELL O5): a pinned host reaches startSession; unset keeps AUTO.
   it('P1: createSession passes a pinned host to startSession', async () => {
     await adapter.createSession('repo:file.gguf', { ...config, host: '0x' + '4'.repeat(40) });
