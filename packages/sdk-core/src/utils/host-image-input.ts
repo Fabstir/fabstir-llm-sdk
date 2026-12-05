@@ -44,16 +44,27 @@ export function refuseOversizeImageMessage(plaintext: string): void {
  * a failed or refused read is `unknown` and says nothing about the host.
  */
 export async function readImageInputSupport(httpUrl: string): Promise<{ support: ImageInputSupport; answered: boolean }> {
+  const read = await readHostCapabilities(httpUrl);
+  if (!read.answered) return { support: 'unknown', answered: false };
+  const value = read.capabilities?.imageInput;
+  return { support: value === true ? 'supported' : value === false ? 'unsupported' : 'unknown', answered: true };
+}
+
+/**
+ * One GET `<httpUrl>/v1/version` (3 s): the host's `capabilities` object, shared by the image and tool-calling reads
+ * (1.39.48). `answered` false: no 2xx answer, so nothing is known about the host.
+ */
+export async function readHostCapabilities(httpUrl: string): Promise<{ capabilities: Record<string, unknown> | undefined; answered: boolean }> {
   let body: any;
   try {
     const response = await fetch(`${httpUrl.replace(/\/+$/, '')}/v1/version`, { signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) });
-    if (!response.ok) return { support: 'unknown', answered: false };
+    if (!response.ok) return { capabilities: undefined, answered: false };
     body = await response.json();
   } catch {
-    return { support: 'unknown', answered: false };
+    return { capabilities: undefined, answered: false };
   }
-  const value = body?.capabilities?.imageInput;
-  return { support: value === true ? 'supported' : value === false ? 'unsupported' : 'unknown', answered: true };
+  const caps = body?.capabilities;
+  return { capabilities: typeof caps === 'object' && caps !== null ? caps : undefined, answered: true };
 }
 
 /** The host's image refusal as its own typed error, from any form the SDK receives it in (else undefined). */

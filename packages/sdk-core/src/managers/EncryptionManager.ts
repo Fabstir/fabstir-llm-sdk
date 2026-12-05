@@ -366,6 +366,17 @@ export class EncryptionManager implements IEncryptionManager {
   }
 
   /**
+   * Decrypt with an AAD the caller built (tool-calling contract 4.3, 1.39.48): the payload's own aadHex is never read,
+   * so an object moved from another request or place fails to decrypt.
+   *
+   * @throws Error if the tag does not verify under `aad`
+   */
+  decryptWithAad(sessionKey: Uint8Array, encrypted: { ciphertextHex: string; nonceHex: string }, aad: string): string {
+    const cipher = xchacha20poly1305(sessionKey, hexToBytes(encrypted.nonceHex), enc.encode(aad));
+    return dec.decode(cipher.decrypt(hexToBytes(encrypted.ciphertextHex)));
+  }
+
+  /**
    * Encrypt data for long-term storage with full ECDSA signature.
    *
    * Algorithm:

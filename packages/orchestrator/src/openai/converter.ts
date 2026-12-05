@@ -69,7 +69,9 @@ async function extractContent(content: string | OpenAIContentPart[] | null, budg
   if (typeof content === 'string') return { text: content, images: [] };
 
   const parts: string[] = [];
-  const images: ImageAttachment[] = [];
+  // One slot per image part, in part order: a fetched image keeps its place however long its fetch takes (0.10.0 O3:
+  // a host that keeps context reuses an image only where it was before, with the same bytes)
+  const slots: Array<ImageAttachment | null> = [];
   const fetches: Promise<void>[] = [];
   for (const part of content) {
     if (part.type === 'text' && part.text) {
@@ -80,14 +82,15 @@ async function extractContent(content: string | OpenAIContentPart[] | null, budg
       if (match) {
         const format = MEDIA_TYPE_MAP[match[1]] || 'png';
         spend(budget, Math.floor(match[2].length * 3 / 4)); // inline images count against the same budget
-        images.push({ data: match[2], format });
+        slots.push({ data: match[2], format });
       } else if (url.startsWith('http://') || url.startsWith('https://')) {
-        fetches.push(fetchImageAsBase64(url, budget).then(img => { if (img) images.push(img); }));
+        const at = slots.push(null) - 1;
+        fetches.push(fetchImageAsBase64(url, budget).then(img => { slots[at] = img; }));
       }
     }
   }
   if (fetches.length > 0) await Promise.all(fetches);
-  return { text: parts.join(''), images };
+  return { text: parts.join(''), images: slots.filter((i): i is ImageAttachment => i !== null) };
 }
 
 /** The call format the model is told to use (0.9.2 T2): JSON (the default), or the Qwen function form. */
@@ -179,14 +182,16 @@ export async function convertOpenAIMessages(
   messages: OpenAIChatMessage[],
   tools?: OpenAITool[],
   format: ToolFormat = 'json',
-): Promise<{ prompt: string; images: ImageAttachment[] }> {
+): Promise<{ prompt: string; images: ImageAttachment[]; imageMessages: number[] }> {
   const allImages: ImageAttachment[] = [];
+  const imageMessages: number[] = [];   // for each image, the index of its input message (0.10.0 O3)
   const budget: ImageBudget = { remaining: MAX_IMAGE_BYTES }; // one budget for all of the request's images (0.9.2)
   let prompt = '';
 
   // Separate system messages and build system block
   const systemParts: string[] = [];
   const nonSystemMessages: OpenAIChatMessage[] = [];
+  const inputIndex = new Map<OpenAIChatMessage, number>(messages.map((m, i) => [m, i]));
   for (const msg of messages) {
     if (msg.role === 'system') {
       // Text parts are kept (they were dropped before 0.9.2).
@@ -214,6 +219,7 @@ export async function convertOpenAIMessages(
 
     const { text, images } = await extractContent(msg.content, budget);
     allImages.push(...images);
+    imageMessages.push(...images.map(() => inputIndex.get(msg)!));
 
     // Only function calls are replayed: other kinds (e.g. custom) have no function to name (0.9.2).
     const calls = (msg.tool_calls ?? []).filter((tc: any) => typeof tc?.function?.name === 'string');
@@ -234,7 +240,7 @@ export async function convertOpenAIMessages(
   }
 
   prompt += '<|im_start|>assistant\n';
-  return { prompt, images: allImages };
+  return { prompt, images: allImages, imageMessages };
 }
 
 export function estimateInputTokens(prompt: string): number {

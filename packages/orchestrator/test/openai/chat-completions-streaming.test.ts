@@ -13,6 +13,7 @@ let streamImpl: (onToken: (t: string) => void, opts: any) => Promise<string> =
 function createSDK() {
   const sessionManager = {
     startSession: vi.fn().mockResolvedValue({ sessionId: 7n, jobId: 7n }),
+    getToolCallingSupport: vi.fn(async () => 'unknown'),   // a host without tool calling: today's path
     sendPromptStreaming: vi.fn((sid: bigint, prompt: string, onToken: any, opts: any) => streamImpl(onToken, opts)),
     endSession: vi.fn().mockResolvedValue(undefined),
   };

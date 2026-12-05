@@ -1555,6 +1555,17 @@ Returns the token usage info from the last completed prompt for a session.
 getLastTokenUsage(sessionId: bigint): TokenUsageInfo | undefined
 ```
 
+From 1.39.49:
+- **Cleared when a turn is sent.** It reads `undefined` while a reply streams, and stays `undefined` if the turn
+  reports no usage. It never holds the previous reply's usage for the current turn.
+- **Stop reports the stopped turn's usage.** On Stop (`options.signal`), the chat paths send `stream_cancel` and read
+  the host's cancelled `stream_end` for up to 3 s, so `onTokenUsage` and `getLastTokenUsage` report the stopped turn's
+  own usage. The call resolves with the reply as it stood at Stop: chunks that arrive later are not added and not
+  passed to `onToken`.
+- On node 8.71.0 a cancelled turn's `tokens_used` counts the chunks sent. The amount billed may be a few tokens more,
+  until the node change in tool-calling contract 1.1.
+- Capability flag: `SDK_CAPABILITIES.stopReadsCancelledUsage`.
+
 **Example:**
 ```typescript
 const usage = sessionManager.getLastTokenUsage(sessionId);
@@ -3983,6 +3994,76 @@ Sending images (`sessionManager.sendPromptStreaming(id, prompt, onToken, { image
 - `IMAGE_INPUT_CODES` and the `ImageInputSupport` type are exported. Capability flags:
   `SDK_CAPABILITIES.imageInputSupport`; `SDK_CAPABILITIES.nativeImageInput` (1.39.46: `IMAGE_INPUT_BUSY`,
   `imageTokens`, `imagesCarried`).
+
+Tools refused by the host (1.39.47, node 8.70.0):
+- A host whose chat model is Qwen4 (`MODEL_CHAT_TEMPLATE=qwen4`, host2 since 2026-12-05) does not run a conversation
+  that carries tool definitions, tool calls or tool results. That means a whole-conversation prompt with `<tools>` in
+  its system turn, a tool turn, or `<tool_call>` in an assistant turn. Every chat method rejects with `SDKError`
+  `TOOL_CALLING_UNAVAILABLE`, the host's own sentence as its message, `details.nodeCode`, and `retryable: false`.
+  On REST (`sendPrompt`, `streamResponse`) it also carries `details.httpStatus` 400. Before 1.39.47 it arrived
+  wrapped as `WS_PROMPT_ERROR` / `PROMPT_SEND_ERROR` / `STREAM_ERROR`.
+- Nothing ran and nothing was billed, and the session stays open. A conversation without tools is served on it as
+  usual. Send the agent's conversation to a host that takes tools (today the UK host, Qwen3.8).
+- The next prompt can follow at once. From 1.39.47 an encrypted prompt ignores every frame that names another
+  request's id: a refused prompt's late `stream_end`, or the tail of a reply that was stopped. The node echoes each
+  message's id, and frames without an id are taken as before.
+- `/v1/version` does not say which hosts refuse, so the refusal itself is the signal. The same rule as for image
+  refusals applies: on a host that sends settled notices, the next prompt first reads the session's state on chain.
+- Capability flag: `SDK_CAPABILITIES.toolCallingRefusalTyped`.
+
+### Tool calling done by the host (1.39.48, node 8.71.0)
+
+The host renders an OpenAI-shaped conversation with its model's own chat template and returns the reply parsed. The
+agreement is the node's wire contract v1 (`docs/node-reference/TOOL-CALLING-WIRE-CONTRACT.md`). Live on host2 (Qwen4)
+since 2026-12-05. The UK host (8.69.0) does not offer it.
+
+```typescript
+const sm = sdk.getSessionManager();
+if ((await sm.getToolCallingSupport(sessionId)) === 'supported') {
+  const turn = await sm.sendMessagesStreaming(sessionId, {
+    messages: [{ role: 'user', content: 'Show me src/main.rs.' }],
+    tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }],
+  }, {
+    onDelta: (change) => { /* content_delta / reasoning_content_delta: show them */ },
+  }, { maxTokens: 4096 });
+  // Act on turn.message.tool_calls only. turn.message is absent on cancel and on an engine failure.
+}
+```
+
+- **Only where the host says so.** `getToolCallingSupport(sessionId)` (also `hostManager.getToolCallingSupport(apiUrl)`)
+  reads `capabilities.toolCalling` from /v1/version, once per session. `'unknown'` (a node before 8.71.0, or no answer)
+  means no: such a node takes the payload as a prompt and bills it. `sendMessagesStreaming` refuses before anything
+  is sent (`TOOL_CALLING_UNAVAILABLE`, `details.source: 'sdk'`) on such a host, on an unencrypted session, and on a
+  session with a LoRA adapter.
+- **Choosing a host.** `startSession({ ..., preferHostCapability: 'toolCalling' })` makes AUTO selection prefer a host
+  that reports it. With none, it chooses as before, and an explicit host is never overridden.
+- **The request.** It has `messages` (system, user, assistant with `reasoning_content` and `tool_calls`, tool) and
+  `tools` (OpenAI function tools). Optional: `toolChoice` (`'auto'` or `'none'`), `parallelToolCalls`, and `images`
+  (`{ data, format, message?: N }`, where N is the index of the user message the image belongs to; the default is the
+  last one).
+- **Holding the conversation.** The caller holds it and sends all of it each time. Nothing is written to the
+  conversation log, and the host keeps none of it.
+- **Images.** Send an image again on every request for as long as the model should see it. Keep it on the same message
+  with the same bytes, and a host with context reuse does not read it afresh.
+- **The reply.**
+  - `turn.message` is the authority: `content`, `reasoning_content`, `tool_calls` (ids made by the host, names as
+    declared), `finish_reason` (`stop` / `tool_calls` / `length`), `parse` and `deltas_match`.
+  - `parse: 'partial'`: the reply was cut, and only whole calls are listed.
+  - `parse: 'failed'`: the host could not read the reply to its end, and lists no calls. Run your own parser on
+    `turn.rawText`.
+  - `onDelta` changes are for display only. They add up to the final texts when `deltas_match` is true.
+- **Checked here.** Every encrypted object of the turn is decrypted with an AAD the SDK builds from the request id and
+  the object's place (`chunk_{index}_{id}`, `encrypted_response_final_{id}`, `parsed_{index}_{id}`,
+  `parsed_message_{id}`). The frame's `aadHex` is never read. An object moved from another request or place ends the
+  turn with `DECRYPTION_FAILED`, and a final message that does not follow the contract with
+  `TOOL_CALLING_PROTOCOL_ERROR`.
+- **Refusals**, all before anything is billed:
+  - `TOOL_CALLING_INVALID_REQUEST`: the host names the field.
+  - `TOOL_CALLING_UNAVAILABLE`.
+  - `IMAGE_INPUT_*`.
+  - `ContextLimitError` (`TOKEN_LIMIT_EXCEEDED`, with `promptTokens` and `contextWindowSize`): the conversation no
+    longer fits, so shorten it.
+- Capability flag: `SDK_CAPABILITIES.toolCallingV1`.
 
 ### findHostsForModels (1.39.33)
 

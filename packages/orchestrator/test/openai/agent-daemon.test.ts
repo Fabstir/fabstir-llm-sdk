@@ -27,6 +27,7 @@ const createdSDKs: any[] = [];
 function createSDK() {
   const sessionManager = {
     startSession: vi.fn(async (cfg: any) => { lastAcquireModels.push(cfg.modelId); return { sessionId: 7n, jobId: 7n }; }),
+    getToolCallingSupport: vi.fn(async () => 'unknown'),   // a host without tool calling: today's path
     sendPromptStreaming: vi.fn(async (_sid: bigint, _p: string, onToken: any, opts: any) => {
       lastPromptSent = _p;
       lastNodeOpts = opts;

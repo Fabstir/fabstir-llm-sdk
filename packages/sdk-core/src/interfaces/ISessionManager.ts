@@ -10,6 +10,7 @@ import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, Chec
 import type { SearchApiResponse } from '../types/web-search.types';
 import type { BlockchainRecoveredConversation } from '../utils/checkpoint-blockchain';
 import type { ImageGenerationOptions, ImageGenerationResult } from '../types/image-generation.types';
+import type { ToolCallingRequest, ToolCallingHandlers, ToolCallingOptions, ToolCallingTurn, ToolCallingSupport } from '../types/tool-calling.types';
 import type { SessionAuthorisation, DelegatedSessionConfig, ExternalSessionConfig } from '../managers/SessionManager';
 
 export interface ISessionManager {
@@ -41,6 +42,20 @@ export interface ISessionManager {
     onToken?: (token: string) => void,
     options?: PromptOptions
   ): Promise<string>;
+
+  /**
+   * One tool-calling turn done by the host (wire contract v1, node 8.71.0; 1.39.48): OpenAI-shaped messages and tools in,
+   * the reply parsed. Only on an encrypted session whose host says capabilities.toolCalling true.
+   */
+  sendMessagesStreaming(
+    sessionId: bigint,
+    request: ToolCallingRequest,
+    handlers?: ToolCallingHandlers,
+    options?: ToolCallingOptions
+  ): Promise<ToolCallingTurn>;
+
+  /** Whether the session's host does tool calling (read once per session; 'unknown' means no). */
+  getToolCallingSupport(sessionId: bigint): Promise<ToolCallingSupport>;
   
   /**
    * Submit checkpoint proof

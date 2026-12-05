@@ -16,6 +16,7 @@ let hangStream = false;
 function createSDK() {
   const sessionManager = {
     startSession: vi.fn().mockResolvedValue({ sessionId: 7n, jobId: 7n }),
+    getToolCallingSupport: vi.fn(async () => 'unknown'),   // a host without tool calling: today's path
     sendPromptStreaming: vi.fn(async (sid: bigint, prompt: string, onToken: any, opts: any) => {
       lastPrompt = prompt;
       lastSignal = opts?.signal;

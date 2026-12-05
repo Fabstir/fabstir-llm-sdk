@@ -12,7 +12,9 @@ import { finishFromNode } from './finish-reason';
 import { ToolCallParser, ParserEvent, normalizeToolName } from './tool-parser';
 import { resolveModel, ModelAliases } from './model-alias';
 import { writeTrace, tapTokens } from './trace';
-import { failureBody, logFailure } from './errors';
+import { failureBody, hostRefusal, logFailure, RequestError } from './errors';
+import { toToolCallingRequest } from './messages-converter';
+import { outcomeOf, ToolCallingPlan, ToolCallingOutcome } from './tool-calling-turn';
 import { toolFormatFor, ToolFormatSetting } from './converter';
 import { messagesProblem, toolsProblem, modelProblem, samplingProblem, functionTools, webSearchOptionsProblem, regionSearchProblem, seedProblem } from './validate';
 import { ModelQueue, MAX_QUEUED_PER_MODEL, QueueTicket } from './model-queue';
@@ -51,8 +53,8 @@ export class ChatCompletionsHandler {
   /** Acquire a (warm) session for the model, run the prompt, release back to the pool. */
   private async run(
     model: string, prompt: string, opts: any,
-    onToken?: (t: string) => void, signal?: AbortSignal,
-  ): Promise<{ response: string; tokensUsed: number; finishReason?: string }> {
+    onToken?: (t: string) => void, signal?: AbortSignal, plan?: ToolCallingPlan,
+  ): Promise<{ response: string; tokensUsed: number; finishReason?: string; outcome?: ToolCallingOutcome }> {
     signal?.throwIfAborted(); // the client left while this request was queued: never take a session
     const { adapter, session } = await this.deps.pool.acquire(model, {
       chainId: this.deps.config.chainId,
@@ -61,7 +63,24 @@ export class ChatCompletionsHandler {
     }, signal);
     const tap = tapTokens(this.deps.config.traceDir, onToken);
     let finished = false;
+    let refused = false; // the host refused before running anything: the session is as it was (0.9.5 O2)
     try {
+      // A host that does tool calling takes the conversation as contract messages and renders it with its model's own
+      // template: no ChatML, no tool-call format chosen here (0.10.0 O1). Other hosts: the ChatML path below, unchanged.
+      if (plan && (await adapter.toolCallingSupport(session.sessionId)) === 'supported') {
+        if (!plan.request) throw new RequestError(plan.problem ?? 'this conversation cannot be sent to a host that does tool calling');
+        const mtap = tapTokens(this.deps.config.traceDir, this.deps.config.traceDir ? () => {} : undefined);   // raw text for the trace only
+        const mopts: any = {};
+        for (const k of ['temperature', 'seed', 'maxTokens']) if (opts?.[k] !== undefined) mopts[k] = opts[k];
+        if (signal) mopts.signal = signal;
+        const { turn, tokensUsed, finishReason } = await adapter.sendMessages(session.sessionId, plan.request, { onDelta: plan.onDelta, onToken: mtap.onToken }, mopts);
+        writeTrace(this.deps.config.traceDir, turn.rawText);
+        finished = !turn.cancelled;
+        if (turn.message && !turn.message.deltas_match) {
+          console.error(`[fabstir-openai] chat.completions: the host's streamed text and its final message differ (deltas_match false) jobId=${session.jobId}`);
+        }
+        return { response: turn.rawText, tokensUsed, finishReason, outcome: outcomeOf(turn, plan.tools, plan.parallel, finishReason) };
+      }
       // Feed the converter-rendered ChatML directly (NOT SessionAdapter's System: concat).
       const result = await adapter.sendPrompt(session.sessionId, prompt, undefined, tap.onToken, signal ? { ...opts, signal } : opts);
       writeTrace(this.deps.config.traceDir, result.response);
@@ -69,10 +88,13 @@ export class ChatCompletionsHandler {
       return result;
     } catch (err) {
       if (tap.seen()) writeTrace(this.deps.config.traceDir, tap.seen());
+      refused = hostRefusal(err) !== undefined;   // a host refusal, or a request found unfit before it was sent
       throw err;
     } finally {
-      // A session whose prompt was cancelled or failed may still receive that prompt's frames: never reuse it.
-      await this.deps.pool.release(adapter, session, { retire: !finished || signal?.aborted === true });
+      // A session whose prompt was cancelled or failed may still receive that prompt's frames: never reuse it. A host
+      // refusal ran nothing, and its late stream_end names its own request id, which the next prompt ignores (sdk-core
+      // 1.39.47 R1): the session is kept (0.9.5 O2).
+      await this.deps.pool.release(adapter, session, { retire: (!finished && !refused) || signal?.aborted === true });
     }
   }
 
@@ -111,7 +133,8 @@ export class ChatCompletionsHandler {
       if (res.destroyed || res.socket?.destroyed) ac.abort();
     }
     const tools = functionTools(body.tools); // only function tools are offered to the model (0.9.2)
-    const { prompt, images } = await convertOpenAIMessages(body.messages, tools, toolFormatFor(this.deps.config.toolFormat, model));
+    const converted = await convertOpenAIMessages(body.messages, tools, toolFormatFor(this.deps.config.toolFormat, model));
+    const { prompt, images } = converted;
     const inputTokens = estimateInputTokens(prompt);
     // Web search only when the client asks (0.9.3 F3): otherwise the SDK's detection would run on the whole ChatML prompt.
     // No SDK heuristic acts on a daemon prompt (0.9.3): web search only when asked; image routing by text is off in
@@ -125,9 +148,17 @@ export class ChatCompletionsHandler {
     if (images.length > 0) opts.images = images;
     const promptOpts = Object.keys(opts).length > 0 ? opts : undefined;
 
-    const run = (onToken: any, signal: any) =>
-      ticket.run(() => this.run(model, prompt, promptOpts, onToken, signal))
-        .then(({ tokensUsed, finishReason }) => ({ tokensUsed, inputTokens, finishReason }));
+    // The plan for a host that does tool calling (0.10.0 O2): built here, used only if the session's host says it does
+    const imageMessages = converted.imageMessages;
+    const tc = toToolCallingRequest(body.messages, {
+      images, imageMessages, tools: tools as any, toolChoice: body.tool_choice, parallelToolCalls: body.parallel_tool_calls,
+      webSearch: body.web_search_options != null,
+    });
+    const plan = (onDelta?: ToolCallingPlan['onDelta']): ToolCallingPlan => ({ ...tc, tools, parallel: body.parallel_tool_calls, onDelta });
+
+    const run = (onToken: any, signal: any, onDelta?: ToolCallingPlan['onDelta']) =>
+      ticket.run(() => this.run(model, prompt, promptOpts, onToken, signal, plan(onDelta)))
+        .then(({ tokensUsed, finishReason, outcome }) => ({ tokensUsed, inputTokens, finishReason, outcome }));
 
     if (body.stream === true) {
       if (tools) {
@@ -156,7 +187,19 @@ export class ChatCompletionsHandler {
 
     if (ac.signal.aborted) return; // the client left during conversion: nothing queued, nobody to answer
     try {
-      const { response, tokensUsed, finishReason: nodeReason } = await ticket.run(() => this.run(model, prompt, promptOpts, undefined, ac.signal));
+      const { response, tokensUsed, finishReason: nodeReason, outcome } = await ticket.run(() => this.run(model, prompt, promptOpts, undefined, ac.signal, plan()));
+      if (outcome) {   // the host did tool calling (0.10.0 O4/O5)
+        const message: any = { role: 'assistant', content: outcome.content || (tools ? null : '') };
+        if (outcome.reasoning) message.reasoning_content = outcome.reasoning;
+        if (outcome.toolCalls.length > 0) message.tool_calls = outcome.toolCalls;
+        replied = true;
+        res.status(200).json({
+          id: generateMessageId(), object: 'chat.completion', created: Math.floor(Date.now() / 1000), model,
+          choices: [{ index: 0, message, finish_reason: outcome.finishReason }],
+          usage: { prompt_tokens: inputTokens, completion_tokens: tokensUsed, total_tokens: inputTokens + tokensUsed },
+        });
+        return;
+      }
       const { reasoning, content: clean } = splitThink(response);
       const message: any = { role: 'assistant', content: clean };
       if (reasoning) message.reasoning_content = reasoning;
@@ -191,7 +234,7 @@ export class ChatCompletionsHandler {
       replied = true;
       if (ac.signal.aborted) return; // the client left: nobody to answer
       logFailure('chat.completions', model, err);
-      res.status(500).json({ error: failureBody(err) }); // the code and the cause, not only the top message (0.9.2 E2)
+      res.status(hostRefusal(err)?.status ?? 500).json({ error: failureBody(err) }); // the code and the cause, not only the top message (0.9.2 E2)
     }
   }
 }

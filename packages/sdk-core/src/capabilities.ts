@@ -188,4 +188,13 @@ export const SDK_CAPABILITIES = Object.freeze({
   /** Hosts whose chat model reads images (node 8.69.0): IMAGE_INPUT_BUSY typed with retryable true,
    *  TokenUsageInfo.imageTokens / imagesCarried (1.39.46). */
   nativeImageInput: true,
+  /** A qwen4 host's refusal of a conversation that carries tools (node 8.70.0) reaches the caller as
+   *  TOOL_CALLING_UNAVAILABLE (retryable false; REST httpStatus 400), not WS_PROMPT_ERROR (1.39.47). */
+  toolCallingRefusalTyped: true,
+  /** Tool calling done by the host (wire contract v1, node 8.71.0): SessionManager.sendMessagesStreaming,
+   *  getToolCallingSupport (and on HostManager), startSession preferHostCapability, TOOL_CALLING_INVALID_REQUEST (1.39.48). */
+  toolCallingV1: true,
+  /** On Stop the chat paths read the host's cancelled stream_end (up to 3 s), so the stopped turn's usage is reported;
+   *  getLastTokenUsage never holds the previous reply's usage for a turn that reported none (1.39.49). */
+  stopReadsCancelledUsage: true,
 } as const);

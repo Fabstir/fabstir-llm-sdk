@@ -8,7 +8,9 @@ import { ToolCallParser, normalizeToolName } from './tool-parser';
 import { sendOpenAIError } from './chat-completions';
 import { resolveModel, ModelAliases } from './model-alias';
 import { toolsSystemBlock, renderToolCall, toolFormatFor, ToolFormat, ToolFormatSetting } from './converter';
-import { failureBody, logFailure } from './errors';
+import { failureBody, hostRefusal, logFailure, RequestError } from './errors';
+import { toToolCallingRequest, responsesInputToMessages } from './messages-converter';
+import { outcomeOf, remainderAfter, ToolCallingPlan, ToolCallingOutcome } from './tool-calling-turn';
 import { inputProblem, toolsProblem, modelProblem, samplingProblem, functionTools, regionSearchProblem } from './validate';
 import { ModelQueue, QueueTicket } from './model-queue';
 import { openSseStream } from './sse';
@@ -102,7 +104,7 @@ export class ResponsesHandler {
   constructor(private readonly deps: { pool: SessionPool; config: ResponsesConfig }) {}
 
 
-  private async run(model: string, prompt: string, onToken?: (t: string) => void, signal?: AbortSignal, sampling?: { temperature?: number; maxTokens?: number; webSearch?: boolean }): Promise<{ response: string; tokensUsed: number; finishReason?: string }> {
+  private async run(model: string, prompt: string, onToken?: (t: string) => void, signal?: AbortSignal, sampling?: { temperature?: number; maxTokens?: number; webSearch?: boolean }, plan?: ToolCallingPlan): Promise<{ response: string; tokensUsed: number; finishReason?: string; outcome?: ToolCallingOutcome }> {
     signal?.throwIfAborted(); // the client left while this request was queued: never take a session
     const { adapter, session } = await this.deps.pool.acquire(model, {
       chainId: this.deps.config.chainId,
@@ -111,7 +113,24 @@ export class ResponsesHandler {
     }, signal);
     const tap = tapTokens(this.deps.config.traceDir, onToken);
     let finished = false;
+    let refused = false; // the host refused before running anything: the session is as it was (0.9.5 O2)
     try {
+      // A host that does tool calling takes the conversation as contract messages (0.10.0 O7), as on the chat route
+      if (plan && (await adapter.toolCallingSupport(session.sessionId)) === 'supported') {
+        if (!plan.request) throw new RequestError(plan.problem ?? 'this conversation cannot be sent to a host that does tool calling');
+        if (sampling?.webSearch) console.error(`[fabstir-openai] responses: a web_search tool was offered; a host that does tool calling searches nothing itself, so it is left out jobId=${session.jobId}`);
+        const mopts: any = {};
+        if (sampling?.temperature !== undefined) mopts.temperature = sampling.temperature;
+        if (sampling?.maxTokens !== undefined) mopts.maxTokens = sampling.maxTokens;
+        if (signal) mopts.signal = signal;
+        const { turn, tokensUsed, finishReason } = await adapter.sendMessages(session.sessionId, plan.request, { onDelta: plan.onDelta }, mopts);
+        writeTrace(this.deps.config.traceDir, turn.rawText);
+        finished = !turn.cancelled;
+        if (turn.message && !turn.message.deltas_match) {
+          console.error(`[fabstir-openai] responses: the host's streamed text and its final message differ (deltas_match false) jobId=${session.jobId}`);
+        }
+        return { response: turn.rawText, tokensUsed, finishReason, outcome: outcomeOf(turn, plan.tools, plan.parallel, finishReason) };
+      }
       const promptOpts: any = { ...sampling };
       if (signal) promptOpts.signal = signal;
       const result = await adapter.sendPrompt(session.sessionId, prompt, undefined, tap.onToken, Object.keys(promptOpts).length > 0 ? promptOpts : undefined);
@@ -120,10 +139,13 @@ export class ResponsesHandler {
       return result;
     } catch (err) {
       if (tap.seen()) writeTrace(this.deps.config.traceDir, tap.seen());
+      refused = hostRefusal(err) !== undefined;
       throw err;
     } finally {
-      // A session whose prompt was cancelled or failed may still receive that prompt's frames: never reuse it.
-      await this.deps.pool.release(adapter, session, { retire: !finished || signal?.aborted === true });
+      // A session whose prompt was cancelled or failed may still receive that prompt's frames: never reuse it. A host
+      // refusal ran nothing, and its late stream_end names its own request id, which the next prompt ignores (sdk-core
+      // 1.39.47 R1): the session is kept (0.9.5 O2).
+      await this.deps.pool.release(adapter, session, { retire: (!finished && !refused) || signal?.aborted === true });
     }
   }
 
@@ -142,6 +164,13 @@ export class ResponsesHandler {
     }
     const tools = functionTools(body.tools); // built-in tools are skipped (0.9.2)
     const prompt = inputToPrompt(body.input, body.instructions, tools, toolFormatFor(this.deps.config.toolFormat, model));
+    // The plan for a host that does tool calling (0.10.0 O7): the same conversation as contract messages, tools in the chat shape
+    const chatTools = tools?.map((t: any) => { const d = t.function ?? t; return { type: 'function' as const, function: { name: d.name, ...(d.description !== undefined ? { description: d.description } : {}), ...(d.parameters !== undefined ? { parameters: d.parameters } : {}) } }; });
+    const tc = toToolCallingRequest(responsesInputToMessages(body.input, body.instructions), {
+      // A web_search tool OFFERED is not an ask: on this path it is left out (logged in run), not refused (review round 1 B4)
+      images: [], imageMessages: [], tools: chatTools as any, toolChoice: body.tool_choice, parallelToolCalls: body.parallel_tool_calls,
+    });
+    const plan = (onDelta?: ToolCallingPlan['onDelta']): ToolCallingPlan => ({ ...tc, tools: tools as ToolCallingPlan['tools'], parallel: body.parallel_tool_calls, onDelta });
     const inputTokens = estimateTokens(prompt);
     // Web search only when the client asks, with a Responses web_search tool (0.9.3 F3).
     // No SDK heuristic acts on a daemon prompt (0.9.3): search only when asked; image routing by text is off in
@@ -154,25 +183,30 @@ export class ResponsesHandler {
     const ticket = this.queue.reserve(model);
     if (!ticket) return sendOpenAIError(res, 429, 'rate_limit_error', `Too many requests are waiting for ${model}; retry shortly`);
     try {
-      if (body.stream === true) await this.handleStreaming(res, model, prompt, inputTokens, tools, sampling, ticket);
-      else await this.handleNonStreaming(res, model, prompt, inputTokens, tools, sampling, ticket);
+      if (body.stream === true) await this.handleStreaming(res, model, prompt, inputTokens, tools, sampling, ticket, plan);
+      else await this.handleNonStreaming(res, model, prompt, inputTokens, tools, sampling, ticket, plan);
     } finally {
       ticket.release();
     }
   }
 
-  private async handleNonStreaming(res: any, model: string, prompt: string, inputTokens: number, tools: any[] | undefined, sampling: { temperature?: number; maxTokens?: number; webSearch?: boolean }, ticket: QueueTicket): Promise<void> {
+  private async handleNonStreaming(res: any, model: string, prompt: string, inputTokens: number, tools: any[] | undefined, sampling: { temperature?: number; maxTokens?: number; webSearch?: boolean }, ticket: QueueTicket, plan: (onDelta?: ToolCallingPlan['onDelta']) => ToolCallingPlan): Promise<void> {
     // A client that leaves while this waits in the queue (or runs) stops its prompt (0.9.2).
     const ac = new AbortController();
     let replied = false;
     res.on?.('close', () => { if (!replied) ac.abort(); });
     if (res.destroyed || res.socket?.destroyed) return; // already gone: nothing queued, nobody to answer
     try {
-      const { response, tokensUsed, finishReason: nodeReason } = await ticket.run(() => this.run(model, prompt, undefined, ac.signal, sampling));
+      const { response, tokensUsed, finishReason: nodeReason, outcome } = await ticket.run(() => this.run(model, prompt, undefined, ac.signal, sampling, plan()));
       const text = splitThink(response).content; // reasoning is dropped on this route (0.9.0 F2d)
       const output: any[] = [];
 
-      if (tools) {
+      if (outcome) {   // the host did tool calling (0.10.0 O7): its text and its calls, with its call ids
+        if (outcome.content) output.push({ type: 'message', id: genId('msg'), role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: outcome.content }] });
+        for (const call of outcome.toolCalls) {
+          output.push({ type: 'function_call', id: genId('fc'), call_id: call.id, name: call.function.name, arguments: call.function.arguments, status: 'completed' });
+        }
+      } else if (tools) {
         const parser = new ToolCallParser(tools);
         const events = [...parser.feed(text), ...parser.flush()];
         let textContent = '';
@@ -195,18 +229,18 @@ export class ResponsesHandler {
       replied = true;
       res.status(200).json({
         id: genId('resp'), object: 'response', created_at: Math.floor(Date.now() / 1000), model,
-        ...responsesEndState(nodeReason), output,
+        ...responsesEndState(outcome?.finishReason === 'length' ? 'length' : nodeReason), output,
         usage: { input_tokens: inputTokens, output_tokens: tokensUsed, total_tokens: inputTokens + tokensUsed },
       });
     } catch (err: any) {
       replied = true;
       if (ac.signal.aborted) return; // the client left: nobody to answer
       logFailure('responses', model, err);
-      res.status(500).json({ error: failureBody(err) }); // 0.9.2 E2
+      res.status(hostRefusal(err)?.status ?? 500).json({ error: failureBody(err) }); // 0.9.2 E2
     }
   }
 
-  private async handleStreaming(res: any, model: string, prompt: string, inputTokens: number, tools: any[] | undefined, sampling: { temperature?: number; maxTokens?: number; webSearch?: boolean }, ticket: QueueTicket): Promise<void> {
+  private async handleStreaming(res: any, model: string, prompt: string, inputTokens: number, tools: any[] | undefined, sampling: { temperature?: number; maxTokens?: number; webSearch?: boolean }, ticket: QueueTicket, plan: (onDelta?: ToolCallingPlan['onDelta']) => ToolCallingPlan): Promise<void> {
     const sse = makeSse();
     const respId = genId('resp');
     const msgId = genId('msg');
@@ -235,8 +269,9 @@ export class ResponsesHandler {
             write(sse('response.output_text.delta', { item_id: msgId, output_index: 0, content_index: 0, delta: evt.text }));
           } else if (evt.type === 'tool_call') {
             const fcId = genId('fc');
-            const args = JSON.stringify(normalizeToolArgs(evt.arguments));
-            const fcItem = { type: 'function_call', id: fcId, call_id: genId('call'), name: normalizeToolName(evt.name, tools), arguments: '', status: 'in_progress' };
+            // A call the host read keeps its id and its arguments as the host wrote them (0.10.0 O7)
+            const args = evt.argumentsText ?? JSON.stringify(normalizeToolArgs(evt.arguments));
+            const fcItem = { type: 'function_call', id: fcId, call_id: evt.callId ?? genId('call'), name: evt.callId ? evt.name : normalizeToolName(evt.name, tools), arguments: '', status: 'in_progress' };
             write(sse('response.output_item.added', { output_index: outputIndex, item: { ...fcItem } }));
             write(sse('response.function_call_arguments.delta', { item_id: fcId, output_index: outputIndex, delta: args }));
             write(sse('response.function_call_arguments.done', { item_id: fcId, output_index: outputIndex, arguments: args }));
@@ -259,10 +294,23 @@ export class ResponsesHandler {
         if (callbackError !== undefined) return;
         try { onContent(think.feed(token).content); } catch (err) { callbackError = err; stream.abort(); }
       };
-      const { tokensUsed, finishReason: nodeReason } = await ticket.run(() => this.run(model, prompt, onToken, stream.signal, sampling));
+      // A host that does tool calling streams its own content changes (0.10.0 O7); reasoning is dropped as above
+      const onDelta = (change: any) => {
+        if (callbackError !== undefined) return;
+        try { if (typeof change.content_delta === 'string' && change.content_delta) processEvents([{ type: 'text', text: change.content_delta }]); }
+        catch (err) { callbackError = err; stream.abort(); }
+      };
+      const { tokensUsed, finishReason: nodeReason, outcome } = await ticket.run(() => this.run(model, prompt, onToken, stream.signal, sampling, plan(onDelta)));
       if (callbackError !== undefined) throw callbackError;
-      onContent(think.end().content);
-      if (parser) processEvents(parser.flush());
+      if (outcome) {
+        // Where our own parser read the reply, what it read beyond the host's streamed text follows it (review round 1 B2)
+        const rest = outcome.source === 'own-parser' ? remainderAfter(fullText, outcome.content) : '';
+        if (rest) processEvents([{ type: 'text', text: rest }]);
+        processEvents(outcome.toolCalls.map((c) => ({ type: 'tool_call', name: c.function.name, callId: c.id, argumentsText: c.function.arguments })));
+      } else {
+        onContent(think.end().content);
+        if (parser) processEvents(parser.flush());
+      }
 
       write(sse('response.output_text.done', { item_id: msgId, output_index: 0, content_index: 0, text: fullText }));
       write(sse('response.content_part.done', { item_id: msgId, output_index: 0, content_index: 0, part: { type: 'output_text', text: fullText } }));
@@ -270,7 +318,7 @@ export class ResponsesHandler {
       write(sse('response.output_item.done', { output_index: 0, item: doneMsg }));
 
       const usage = { input_tokens: inputTokens, output_tokens: tokensUsed, total_tokens: inputTokens + tokensUsed };
-      const end = responsesEndState(nodeReason);
+      const end = responsesEndState(outcome?.finishReason === 'length' ? 'length' : nodeReason);
       write(sse(end.status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response: { ...respObj, ...end, output: [doneMsg, ...outputItems], usage } }));
       stream.end();
     } catch (err: any) {

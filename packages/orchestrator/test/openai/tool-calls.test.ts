@@ -12,6 +12,7 @@ let streamTokens: string[] = [];
 function createSDK() {
   const sessionManager = {
     startSession: vi.fn().mockResolvedValue({ sessionId: 7n, jobId: 7n }),
+    getToolCallingSupport: vi.fn(async () => 'unknown'),   // a host without tool calling: today's path
     sendPromptStreaming: vi.fn(async (sid: bigint, p: string, onToken: any) => {
       if (onToken) { for (const t of streamTokens) onToken(t); return streamTokens.join(''); }
       return nonStreamResponse;

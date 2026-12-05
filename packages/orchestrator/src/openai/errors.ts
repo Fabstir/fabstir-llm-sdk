@@ -66,10 +66,43 @@ export function failureMessage(d: FailureDescription): string {
   return d.causes.length ? `${d.message} — caused by: ${d.causes.join('; ')}` : d.message;
 }
 
+/**
+ * The host's refusals that ran nothing and left the session open (0.9.5 O1, IMPLEMENTATION-QWEN4-HOST2): nothing billed,
+ * so the client is answered as for a request the host will not take, not 500 (which OpenAI clients retry), and the
+ * session goes back to the pool. TOOL_CALLING_UNAVAILABLE: a host that does not take tools (node 8.70.0, qwen4).
+ * IMAGE_INPUT_BUSY is worth sending again in a moment. Read only from the error's own code, as sdk-core types them.
+ */
+const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: string }> = new Map([
+  ['TOOL_CALLING_UNAVAILABLE', { status: 400, type: 'invalid_request_error' }],
+  // 0.10.0 O6 (contract v1 section 5): a messages request the host will not take as sent
+  ['TOOL_CALLING_INVALID_REQUEST', { status: 400, type: 'invalid_request_error' }],
+  // 0.10.0 O6: the conversation no longer fits the model's window, refused before anything is generated. OpenAI's own code,
+  // which agent clients read as "shorten the conversation".
+  ['TOKEN_LIMIT_EXCEEDED', { status: 400, type: 'invalid_request_error', code: 'context_length_exceeded' }],
+  ['IMAGE_INPUT_UNAVAILABLE', { status: 400, type: 'invalid_request_error' }],
+  ['IMAGE_INPUT_FAILED', { status: 400, type: 'invalid_request_error' }],
+  ['IMAGE_INPUT_TOO_MANY', { status: 400, type: 'invalid_request_error' }],
+  ['IMAGE_INPUT_BUSY', { status: 429, type: 'rate_limit_error' }],
+]);
+
+/** The answer for a host refusal (`hostRefusal(err) !== undefined` also means: keep the session), else undefined. */
+export function hostRefusal(err: any): { status: number; type: string; code?: string } | undefined {
+  // A request found unfit before anything was sent (0.10.0: e.g. an assistant message last on the tool-calling path)
+  if (err instanceof RequestError) return { status: 400, type: 'invalid_request_error' };
+  try { return typeof err?.code === 'string' ? HOST_REFUSALS.get(err.code) : undefined; } catch { return undefined; }
+}
+
 /** OpenAI's error object: `{message, type, code}`. */
 export function failureBody(err: any): { message: string; type: string; code?: string } {
   const d = describeFailure(err);
-  return { message: failureMessage(d), type: 'server_error', ...(d.code ? { code: d.code } : {}) };
+  const refusal = hostRefusal(err);
+  const code = refusal?.code ?? d.code;
+  let message = failureMessage(d);
+  // The two counts of a context refusal (sdk-core ContextLimitError), so the client can tell how much to cut
+  if (d.code === 'TOKEN_LIMIT_EXCEEDED' && Number.isFinite(err?.promptTokens) && Number.isFinite(err?.contextWindowSize)) {
+    message = `${message} (the conversation is ${err.promptTokens} tokens; the model's window is ${err.contextWindowSize})`;
+  }
+  return { message, type: refusal?.type ?? 'server_error', ...(code ? { code } : {}) };
 }
 
 /** One line on stderr per failed request: route, model, code, message with its causes, and any ids. */

@@ -36,6 +36,8 @@ import { getImageGenerationCapabilitiesFromHost } from '../utils/host-image-gene
 import type { ImageGenerationCapabilities } from '../types/image-generation.types';
 import { RegionPolicy, REGION_GATE_CODES } from '../utils/region-policy';
 import { readImageInputSupport, type ImageInputSupport } from '../utils/host-image-input';
+import { readToolCallingSupport } from '../utils/host-tool-calling';
+import type { ToolCallingSupport } from '../types/tool-calling.types';
 import { readHostHistorySettings, type HostHistorySettings } from '../utils/host-history-settings';
 import { mapWithConcurrency, DISCOVERY_CONCURRENCY } from '../utils/concurrency';
 
@@ -1297,6 +1299,16 @@ export class HostManager {
   async getImageInputSupport(apiUrl: string, hostAddress?: string): Promise<ImageInputSupport> {
     this.regionPolicy.assertHost({ address: hostAddress, endpoint: apiUrl, job: 'probe' }, this.regionTransform);
     return (await readImageInputSupport(apiUrl)).support;
+  }
+
+  /**
+   * Whether the host does tool calling itself (wire contract v1, node 8.71.0; 1.39.48): `'supported'` only when its
+   * /v1/version says `capabilities.toolCalling` true. `'unknown'` (an older node, a failed read) must be treated as no:
+   * such a node bills a messages payload as a prompt. One GET (3 s); in a storage region the host must be listed.
+   */
+  async getToolCallingSupport(apiUrl: string, hostAddress?: string): Promise<ToolCallingSupport> {
+    this.regionPolicy.assertHost({ address: hostAddress, endpoint: apiUrl, job: 'probe' }, this.regionTransform);
+    return (await readToolCallingSupport(apiUrl)).support;
   }
 
   /**

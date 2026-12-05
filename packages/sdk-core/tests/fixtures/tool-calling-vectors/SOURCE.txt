@@ -1,0 +1,2 @@
+
+Copied unchanged from fabstir-llm-node docs/tool-calling-vectors at commit 6a7513a (contract v1 draft 0.9), 2026-12-05.

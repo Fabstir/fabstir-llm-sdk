@@ -27,7 +27,9 @@ const SID = A.toString();
 const USAGE = { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150, context_window_size: 8192 };
 const chunk = (extra: Record<string, unknown> = {}) => ({ type: 'encrypted_chunk', session_id: SID, payload: { ciphertextHex: 'ct', nonceHex: 'nn', aadHex: 'aa' }, ...extra });
 const end = (usage: unknown) => ({ type: 'stream_end', session_id: SID, tokens_used: 30, finish_reason: 'stop', ...(usage === undefined ? {} : { usage }) });
-const compaction = (extra: Record<string, unknown> = {}) => ({ type: 'history_compaction', state: 'started', session_id: SID, id: 'x-1', ...extra });
+/** The node echoes the prompt's message id on its frames: the fake socket puts the last sent id in place of ECHO (1.39.47 R1). */
+const ECHO = '<echo-request-id>';
+const compaction = (extra: Record<string, unknown> = {}) => ({ type: 'history_compaction', state: 'started', session_id: SID, id: ECHO, ...extra });
 
 /** A manager with one registered session on a fake socket; each encrypted prompt is answered with `reply()`'s frames. */
 function manager(opts: { reply?: () => any[] } = {}) {
@@ -46,8 +48,11 @@ function manager(opts: { reply?: () => any[] } = {}) {
   const ws: any = new FakeWs();
   ws.disconnect = vi.fn(async () => {});
   ws.order = [] as string[];
+  const emit = ws.emit.bind(ws);
+  ws.emit = (f: any) => emit(f?.id === ECHO ? { ...f, id: ws.lastId } : f);
   const send = ws.sendWithoutResponse.bind(ws);
   ws.sendWithoutResponse = async (m: any) => {
+    if (m.type === 'encrypted_message') ws.lastId = m.id;
     await send(m);
     ws.order.push(`sent:${m.type}`);
     if (m.type === 'encrypted_message') (opts.reply?.() ?? [chunk(), end(USAGE)]).forEach((f, i) => setTimeout(() => ws.emit(f), i));   // one socket message per task, as on a real socket

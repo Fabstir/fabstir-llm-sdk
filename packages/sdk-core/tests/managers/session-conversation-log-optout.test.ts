@@ -222,6 +222,9 @@ describe('SDK_CAPABILITIES (D22)', () => {
       docxExtraction: true,
       hostHistoryCompaction: true,
       nativeImageInput: true,
+      toolCallingRefusalTyped: true,
+      toolCallingV1: true,
+      stopReadsCancelledUsage: true,
     });
   });
 });

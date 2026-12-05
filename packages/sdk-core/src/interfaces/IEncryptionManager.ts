@@ -145,6 +145,9 @@ export interface IEncryptionManager {
     encrypted: EncryptedMessage
   ): string;
 
+  /** Decrypt with an AAD the caller built; the payload's aadHex is not read (tool-calling contract 4.3, 1.39.48). */
+  decryptWithAad(sessionKey: Uint8Array, encrypted: { ciphertextHex: string; nonceHex: string }, aad: string): string;
+
   /**
    * Encrypt data for long-term storage with full ECDSA signature.
    *

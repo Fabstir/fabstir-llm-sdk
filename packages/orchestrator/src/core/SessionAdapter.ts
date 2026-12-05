@@ -1,4 +1,4 @@
-import type { FabstirSDKCore } from '@fabstir/sdk-core';
+import type { FabstirSDKCore, ToolCallingRequest, ToolCallingHandlers, ToolCallingTurn, ToolCallingSupport } from '@fabstir/sdk-core';
 import type { OrchestratorSession, SessionAdapterConfig } from '../types';
 
 export interface PromptOptions {
@@ -22,6 +22,8 @@ export class SessionAdapter {
     const sessionConfig = {
       modelId: model,
       host: config.host ?? '', // '' → the SDK's AUTO selection
+      // AUTO prefers a host that does tool calling itself (sdk-core 1.39.48; 0.10.0 O1); never overrides an explicit host
+      ...(config.host ? {} : { preferHostCapability: 'toolCalling' as const }),
       chainId: config.chainId,
       depositAmount: config.depositAmount,
       encryption: config.encryption ?? true,
@@ -75,6 +77,35 @@ export class SessionAdapter {
     }
 
     return { response, tokensUsed, finishReason };
+  }
+
+  /** Whether the session's host does tool calling (wire contract v1): read once per session by sdk-core. */
+  async toolCallingSupport(sessionId: bigint): Promise<ToolCallingSupport> {
+    return this.sdk.getSessionManager().getToolCallingSupport(sessionId);
+  }
+
+  /**
+   * One tool-calling turn done by the host (0.10.0 O1): the conversation as contract messages, the reply parsed. Token
+   * usage as for sendPrompt.
+   */
+  async sendMessages(
+    sessionId: bigint,
+    request: ToolCallingRequest,
+    handlers: ToolCallingHandlers,
+    options?: PromptOptions,
+  ): Promise<{ turn: ToolCallingTurn; tokensUsed: number; finishReason?: string }> {
+    let tokensUsed = 0;
+    let finishReason: string | undefined;
+    const turn = await this.sdk.getSessionManager().sendMessagesStreaming(sessionId, request, handlers, {
+      ...options,
+      onTokenUsage: (usage: { totalTokens: number; finishReason?: string }) => {
+        tokensUsed = usage.totalTokens;
+        finishReason = usage.finishReason;
+        options?.onTokenUsage?.(usage);
+      },
+    } as any);
+    if (tokensUsed === 0) tokensUsed = Math.ceil(turn.rawText.length / 4);
+    return { turn, tokensUsed, finishReason: finishReason ?? turn.finishReason };
   }
 
   async endSession(sessionId: bigint): Promise<void> {

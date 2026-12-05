@@ -75,7 +75,7 @@ Until the delegate is authorised with allowance remaining, the inference routes 
 | `FABSTIR_CHAIN_ID`, `FABSTIR_RPC_URL` | chain (84532 Base Sepolia) and RPC | `84532`, the chain's RPC |
 | `FABSTIR_AUTHORIZE_URL` | the URL a `402` points to | — |
 | `FABSTIR_PROOF_GRACE_MS` | wait for the host's proof before settling | `30000` |
-| `FABSTIR_TOOL_FORMAT` | the tool-call format the model is told to use. `auto` (0.9.3): the Qwen template's own `<function=…><parameter=…>` form for Qwen3.8 models, JSON (`<tool_call>{"name": …, "arguments": {…}}</tool_call>`) for others. `json` / `function` force one format for every model. Earlier calls are replayed in the same format. Any other value is refused at start-up | `auto` |
+| `FABSTIR_TOOL_FORMAT` | the tool-call format the model is told to use. `auto` (0.9.3): the Qwen template's own `<function=…><parameter=…>` form for Qwen3.8 models, JSON (`<tool_call>{"name": …, "arguments": {…}}</tool_call>`) for others. `json` / `function` force one format for every model. Earlier calls are replayed in the same format. Any other value is refused at start-up. Does not apply on a host that does tool calling itself (0.10.0, below) | `auto` |
 | `FABSTIR_OPENAI_TRACE` | a folder: each completion's raw model output (before reasoning and tool calls are separated) is written there, one `0600` file per reply. Prompts are never written. For diagnosing a model's output; off in normal use | off |
 
 Contract addresses come from the SDK's chain registry. Without `FABSTIR_PAYER` the CLI is self-funded from
@@ -155,10 +155,44 @@ What the daemon does for an agent (0.9.0 / 0.9.1):
   - `n` for images is 1–10.
   - A malformed request answers `400 invalid_request_error`. No request can stop the daemon.
   - Tools other than function tools (e.g. Responses built-ins) are ignored.
+- **Tool calling done by the host (0.10.0).**
+  - Where a session's host says `capabilities.toolCalling` true (node 8.71.0; host2 with Qwen4 since
+    2026-12-05), the daemon sends the conversation to it as OpenAI-shaped messages and tools (sdk-core
+    `sendMessagesStreaming`). The host renders them with its model's own chat template and returns the reply parsed.
+  - On such a host no ChatML is written and `FABSTIR_TOOL_FORMAT` does not apply. Everywhere else, nothing changes.
+  - New sessions prefer such a host when the pool chooses one.
+  - Chat completions and the Responses API both use it, streamed and not. Text and reasoning stream from the host's
+    own reading of the reply, never its markup. Tool calls come from its final message, with the host's call ids,
+    whole and after the text.
+  - When the host could not read a reply, the daemon's own parser reads the raw text. With
+    `parallel_tool_calls: false` it keeps only the first call.
+  - On this path:
+    - a conversation that ends with an assistant message is refused `400`;
+    - so is a request with web search;
+    - a conversation that no longer fits the model is `400` with code `context_length_exceeded`, and the counts in the
+      message.
+  - Images keep their order and their message, so a host that keeps context does not read them again.
+- **Known limitation: single-message requests on hosts without tool calling.**
+  - On such a host the daemon sends a ChatML prompt.
+  - A request that is ONE user message with no system message is taken by the node as the next turn of a chat whose
+    history the host holds: the node puts that session's earlier such requests in front of it, then stores it.
+  - The daemon keeps one session per model, so independent one-message requests (a plain client, API checks) are
+    answered as one conversation.
+  - OpenCode is not affected: it always sends a system message and its own history.
+  - Hosts that do tool calling are not affected: their requests are held by the client by contract.
+  - A fix (the client marking the conversation as its own) is agreed in principle with the node developer.
+- **Host refusals (0.9.5).** Some refusals mean the host ran nothing and billed nothing, and they are answered as
+  client errors instead of 500, which clients would retry:
+  - `TOOL_CALLING_UNAVAILABLE` answers `400 invalid_request_error`. It comes from a host whose model does not take
+    tools (node 8.70.0 with Qwen4, e.g. host2), and coding agents must use a host that does (the UK host).
+  - `IMAGE_INPUT_UNAVAILABLE`, `IMAGE_INPUT_FAILED` and `IMAGE_INPUT_TOO_MANY` answer `400 invalid_request_error`.
+  - `IMAGE_INPUT_BUSY` answers `429 rate_limit_error`, so try again in a moment.
+  - A stream gets the same `type` and code in its error event; `response.failed` carries the code and the message.
+  - The session is kept for the next request. Every other failure still ends it.
 - **Why a request failed.** A failure answers with the error's code and its causes (e.g. "Session setup failed after
-  funding — caused by: …"), in the 500 body, the stream's error event or `response.failed`. Each failure is also
-  written as one line on stderr, with any session or job id, so an operator can see money committed (0.9.2). Prompts
-  and keys are never logged.
+  funding — caused by: …"), in the error body (500, or 400 / 429 for the host refusals above), the stream's error
+  event or `response.failed`. Each failure is also written as one line on stderr, with any session or job id, so an
+  operator can see money committed (0.9.2). Prompts and keys are never logged.
 
 ## Running an agent in an NVIDIA OpenShell sandbox
 

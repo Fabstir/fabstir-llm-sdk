@@ -660,3 +660,4 @@ export * from './moderation.types';
 // Wire shapes frozen in docs/node-reference/DESIGN-TRAINING-M0-INTERFACE.md v0.3.12.
 
 export * from './training.types';
+export * from './tool-calling.types';

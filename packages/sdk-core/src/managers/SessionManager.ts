@@ -80,6 +80,12 @@ import { submitTrainingWs } from '../utils/training-ws';
 import type { TrainingHandle, TrainingWsOptions } from '../utils/training-ws';
 import type { TrainingJob } from '../types/training.types';
 import { readImageInputSupport, imageInputRefusal, refuseOversizeImageMessage, type ImageInputSupport } from '../utils/host-image-input';
+import { toolCallingRefusal, readToolCallingSupport, TOOL_CALLING_UNAVAILABLE } from '../utils/host-tool-calling';
+import { aadChunk, aadResponse, aadParsed, aadMessage, readFinalMessage, readChanges, buildToolCallingPayload, chunkRawText } from '../utils/tool-calling';
+import type { ToolCallingRequest, ToolCallingHandlers, ToolCallingTurn, ToolCallingFinalMessage, ToolCallingSupport, ToolCallingOptions } from '../types/tool-calling.types';
+
+/** A messages turn's own failures, passed to the caller as themselves (1.39.48). */
+const TOOL_TURN_OWN_CODES: ReadonlySet<string> = new Set(['DECRYPTION_FAILED', 'TOOL_CALLING_PROTOCOL_ERROR']);
 
 /**
  * Check if a string is a bytes32 hash (0x + 64 hex chars)
@@ -244,6 +250,11 @@ export interface ExtendedSessionConfig extends SessionConfig {
   /** AUDIT-F3: Timeout window in seconds (60-3600, default 300) */
   proofTimeoutWindow?: number;
   encryption?: boolean; // NEW: Enable E2EE
+  /**
+   * 1.39.48: with AUTO selection, prefer a host whose /v1/version says capabilities.toolCalling true (wire contract v1);
+   * with none, choose as before. Never overrides an explicit host or endpoint.
+   */
+  preferHostCapability?: 'toolCalling';
   /** false → no S5 conversation log for this session: no initial write, no appends, no re-saves (1.39.0). */
   conversationLog?: boolean;
   groupId?: string; // NEW: Session Groups integration
@@ -439,6 +450,7 @@ export class SessionManager implements ISessionManager {
   /** The one job in flight per session id (1.39.14, IMPLEMENTATION-SESSION-JOB-EXCLUSIVE G1). */
   /** Each session host's answer on image input (1.39.36 I2), kept once the host answered. */
   private imageInputBySession = new Map<string, ImageInputSupport>();
+  private toolCallingBySession = new Map<string, ToolCallingSupport>();   // 1.39.48
   /** What the host said at each session's last acked init (node 8.67.6 history_messages_held; 1.39.39). */
   private sessionInitInfo = new Map<string, SessionInitInfo>();
   /** The session_init_ack counts (node 8.67.1) per connection that carried an init (1.39.35). */
@@ -478,6 +490,21 @@ export class SessionManager implements ISessionManager {
       return true;
     }
     return String(frame.session_id) === String(sessionId);
+  }
+
+  /**
+   * 1.39.47 R1: whether a frame names another request than `requestId`. The node echoes an encrypted message's `id` on
+   * every frame of its reply (chunks, encrypted_response, history_compaction, error, stream_end), and an earlier
+   * prompt's frames can arrive after the next prompt is sent (a refusal's stream_end; an aborted reply's tail). A frame
+   * without an id (older nodes) cannot be attributed and is taken as before.
+   */
+  private static namesOtherRequest(frame: any, requestId: string): boolean {
+    return frame?.id !== undefined && frame?.id !== null && String(frame.id) !== requestId;
+  }
+
+  /** A fresh id for one encrypted message: the node echoes it on that message's frames (1.39.47 R1). */
+  private static newRequestId(): string {
+    return `${Date.now()}-${Math.random().toString(36).substring(2, 12)}`;
   }
 
   /**
@@ -630,6 +657,9 @@ export class SessionManager implements ISessionManager {
     if (httpStatus === 403 && code === 'SESSION_AUTH_DENIED') {
       throw new SDKError(parsed?.message || 'session authorisation denied', 'SESSION_AUTH_DENIED',
         { nodeCode: code, sessionId, httpStatus });
+    }
+    if (httpStatus === 400 && code === TOOL_CALLING_UNAVAILABLE) {   // node 8.70.0 qwen4 hosts (1.39.47 T1)
+      throw new SDKError(parsed?.message || code, code, { nodeCode: code, retryable: false, sessionId, httpStatus });
     }
   }
 
@@ -797,6 +827,7 @@ export class SessionManager implements ISessionManager {
     this.settledRestNodes.delete(sessionId);
     this.jobCompletionNodes.delete(sessionId);
     this.imageInputBySession.delete(sessionId);
+    this.toolCallingBySession.delete(sessionId);
     this.sessionInitInfo.delete(sessionId);
     this.holdsKeyProbeFailedAt.delete(sessionId);
     if (this.wsSessionId === sessionId) {
@@ -1022,6 +1053,7 @@ export class SessionManager implements ISessionManager {
     const model = config.modelId || config.model;
     let provider = config.host || config.provider;
     let endpoint = config.endpoint;
+    let toolCallingRead: ToolCallingSupport | undefined;   // 1.39.48 S7
 
     // Host and endpoint are settled BEFORE any funding (1.39.10). A host the SDK chose (AUTO) or whose endpoint it looked
     // up (an explicit host with no endpoint) must answer GET /v1/health first; an endpoint the caller supplied is theirs.
@@ -1049,12 +1081,21 @@ export class SessionManager implements ISessionManager {
         this.regionPolicy.allows({ address: h.address, endpoint: endpoint ?? h.apiUrl ?? undefined }, this.endpointTransform);
       const allow = this.regionPolicy.restricted ? inRegion : undefined;
       const outsideRegion: string[] = [];   // a selection service that ignored `allow`: skipped all the same
+      // 1.39.48 S7: a preferred capability excludes, first, the healthy hosts that do not report it; with none left the
+      // choice is made as before over them (a preference, not a requirement: a ChatML host still serves an agent).
+      let preferring = config.preferHostCapability === 'toolCalling';
+      const notCapable: string[] = [];
       for (;;) {
-        const excluded = [...unreachable.map((u) => u.host), ...outsideRegion];
+        const excluded = [...unreachable.map((u) => u.host), ...outsideRegion, ...(preferring ? notCapable : [])];
         const selectedHost = allow   // Global: called exactly as before 1.39.27
           ? await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded, allow)
           : await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded);
         if (!selectedHost || excluded.some((a) => a.toLowerCase() === selectedHost.address.toLowerCase())) {
+          if (preferring && notCapable.length > 0) {
+            console.warn(`[SessionManager] No healthy host for model "${model}" reports tool calling; choosing among the others`);
+            preferring = false;
+            continue;
+          }
           if (this.regionPolicy.restricted && unreachable.length === 0) {
             // Or, with no usable list any more (it expired meanwhile): that refusal instead (1.39.37).
             throw this.regionPolicy.noneListed('session', `no host on this region's list serves model "${model}" — no session opened`);
@@ -1081,6 +1122,11 @@ export class SessionManager implements ISessionManager {
           console.warn(`[SessionManager] Host ${selectedHost.address} did not answer at ${candidate}/v1/health — skipped`);
           unreachable.push({ host: selectedHost.address, endpoint: candidate });
           continue;
+        }
+        if (preferring) {
+          const read = await readToolCallingSupport(SessionManager.nodeRestBase(candidate));
+          if (read.support !== 'supported') { notCapable.push(selectedHost.address); continue; }
+          toolCallingRead = read.support;   // kept for the session once it exists
         }
         provider = selectedHost.address;
         endpoint = candidate;
@@ -1253,6 +1299,7 @@ export class SessionManager implements ISessionManager {
 
         // Store in memory
         this.sessions.set(sessionId.toString(), sessionState);
+        if (toolCallingRead) this.toolCallingBySession.set(sessionId.toString(), toolCallingRead);   // read during selection (S7)
 
         // Persist to storage (convert BigInt values to strings for JSON serialization)
         stage = 'conversation-log';
@@ -1746,8 +1793,8 @@ export class SessionManager implements ISessionManager {
 
       return response;
     } catch (error: any) {
-      // The node's REST refusals reach the caller as themselves (1.39.23 R2)
-      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED') throw error;
+      // The node's REST refusals reach the caller as themselves (1.39.23 R2; tools 1.39.47 T1)
+      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED' || error?.code === TOOL_CALLING_UNAVAILABLE) throw error;
       throw new SDKError(
         `Failed to send prompt: ${error.message}`,
         'PROMPT_SEND_ERROR',
@@ -1854,46 +1901,13 @@ export class SessionManager implements ISessionManager {
       // The caller's prompt as given; the caller adds any RAG context (Milestone B D39: this sent the session id).
       const augmentedPrompt = prompt;
 
-      // Get WebSocket URL from endpoint
-      const wsUrl = endpoint.includes('ws://') || endpoint.includes('wss://')
-        ? endpoint 
-        : endpoint.replace('http://', 'ws://').replace('https://', 'wss://') + '/v1/ws';
-
-      // Force new WebSocket if session changed (old connection belongs to previous session)
-      if (this.wsClient && this.wsSessionId && this.wsSessionId !== sessionIdStr) {
-        this.markMaySettle(this.wsSessionId);   // its connection closes: the node may settle it (1.39.21 S1)
-        try { await this.wsClient.disconnect(); } catch (_) { /* ignore */ }
-        this.wsClient = undefined;
-        this.wsSessionId = undefined;
-        this.sessionKey = undefined;
-        this.messageIndex = 0;
-      }
-
-      // Initialize WebSocket client if not already connected
-      if (!this.wsClient || !this.wsClient.isConnected()) {
-        // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
-        if (this.wsClient) this.markMaySettle(this.wsSessionId);
-        this.wsClient = new WebSocketClient(wsUrl, this.sharedSocketOptions(session));
-        // Owned from creation, so ending another session never closes it while it connects (Milestone B review M3)
-        this.wsSessionId = sessionIdStr;
-        this.watchConnectionIdentity(this.wsClient);
-        await this.wsClient.connect();
-
-        // Set up global RAG message handlers
-        this._setupRAGMessageHandlers();
-
-        // Set up global web search message handlers (Phase 5.2-5.3)
-        this._setupWebSearchMessageHandlers();
-
-        // Set up global session status handler (Phase 14.3)
-        this._setupSessionStatusHandler();
-      }
-
-      // Again after the socket setup, which may have replaced a dropped connection (1.39.21 S1/S2)
-      await this.refuseIfSettledOnChain(sessionIdStr, session);
+      await this.prepareSharedSocket(sessionIdStr, session, endpoint);   // 1.39.48: shared with the messages path
+      if (!this.wsClient) throw new SDKError('WebSocket client not available', 'WEBSOCKET_NOT_AVAILABLE');
 
       // Add original prompt to session (not augmented) — only once it will be sent (settled-guard review round 7)
       session.prompts.push(prompt);
+      // This turn's usage replaces the last one's; a turn that reports none leaves none, never the last reply's (1.39.49 K2)
+      session.lastTokenUsage = undefined;
 
       // Non-blocking host health check (fires callback asynchronously)
       if (options?.onHostHealthWarning && session.endpoint) {
@@ -1908,27 +1922,7 @@ export class SessionManager implements ISessionManager {
       // Re-init before each prompt, except where the node keeps the key for the connection (Milestone B D38): a
       // re-init mid-stream replaces the key a reply on this session is still decrypted with.
       if (session.encryption && this.encryptionManager) {
-        if (!(await this.sharedConnectionHoldsKey(sessionIdStr))) {
-          // Send encrypted session init
-          const config: ExtendedSessionConfig = {
-            chainId: session.chainId,
-            host: session.provider,
-            modelId: session.model,
-            endpoint: session.endpoint,
-            paymentMethod: 'deposit',
-            encryption: true,
-            lora: session.lora,          // E.3: a re-init MUST re-send it
-            onServeBackError: session.onServeBackError,
-          };
-          await this.sendEncryptedInit(this.wsClient, config, sessionId, session.jobId);
-        }
-        // Before the prompt frame: what the host said at the session's latest acked init (1.39.39) — this call's, or an
-        // earlier one's where the connection keeps the key, or one a vector upload or an image ran. The page's callback
-        // must not be able to stop a prompt.
-        const initInfo = this.getSessionInitInfo(sessionIdStr);
-        if (initInfo && options?.onSessionInit) {
-          try { options.onSessionInit(initInfo); } catch (err) { console.warn('[SessionManager] onSessionInit threw:', err); }
-        }
+        await this.ensureEncryptedInit(sessionId, sessionIdStr, session, options?.onSessionInit);   // 1.39.48: shared
       } else {
         // Send plaintext session init (opt-out or no encryption manager)
         const signer = (this.paymentManager as any).signer;
@@ -1985,6 +1979,9 @@ export class SessionManager implements ISessionManager {
             // Guard against double resolution (mobile browser race condition fix)
             let isResolved = false;
             let safetyTimeout: ReturnType<typeof setTimeout> | undefined;
+            // 1.39.49 K1: after Stop, the reply as it stood, and the listener stays (3 s) for the cancelled stream_end
+            let stoppedAt: string | undefined;
+            let onStop: (() => void) | undefined;
             const safeResolve = (value: string) => {
               if (!isResolved) {
                 isResolved = true;
@@ -1992,16 +1989,20 @@ export class SessionManager implements ISessionManager {
                 if (safetyTimeout) clearTimeout(safetyTimeout);
                 unsubscribe();
                 unregisterWaiter();
+                if (onStop) options?.signal?.removeEventListener('abort', onStop);   // a later abort cancels nothing
                 resolve(value);
               }
             };
             const safeReject = (err: Error) => {
+              // After Stop the call resolves with the reply as it stood, whatever happens in the wait (1.39.49 review)
+              if (stoppedAt !== undefined) { safeResolve(stoppedAt); return; }
               if (!isResolved) {
                 isResolved = true;
                 clearTimeout(timeout);
                 if (safetyTimeout) clearTimeout(safetyTimeout);
                 unsubscribe();
                 unregisterWaiter();
+                if (onStop) options?.signal?.removeEventListener('abort', onStop);
                 reject(err);
               }
             };
@@ -2015,7 +2016,9 @@ export class SessionManager implements ISessionManager {
             let encChunkCount = 0;
             // v1.13.4: deferred resolution — wait for stream_end after encrypted_response
 
+            const requestId = SessionManager.newRequestId();   // 1.39.47 R1: before the listener, so it knows its own frames
             const unsubscribe = this.wsClient!.onMessage(async (data: any) => {
+              if (SessionManager.namesOtherRequest(data, requestId)) return;
               // Skip processing if already resolved
               if (isResolved) return;
 
@@ -2026,6 +2029,7 @@ export class SessionManager implements ISessionManager {
               if (!this.frameTargetsSession(data, sessionIdStr)) return;
 
               if (data.type === 'encrypted_chunk' && this.sessionKey) {
+                if (stoppedAt !== undefined) return;   // after Stop: not part of the reply (1.39.49 K1)
                 encChunkCount++;
                 // Reset timeout on each chunk (sliding window)
                 clearTimeout(timeout);
@@ -2077,8 +2081,8 @@ export class SessionManager implements ISessionManager {
                 }
               } else if (data.type === 'stream_end') {
                 if (safetyTimeout) clearTimeout(safetyTimeout);
-                this._processStreamEnd(data, encChunkCount, session, options);
-                safeResolve(fullResponse);
+                this._processStreamEnd(data, encChunkCount, session, options);   // a cancelled turn's usage too (K1)
+                safeResolve(stoppedAt ?? fullResponse);
               } else if (data.type === 'error') {
                 console.error('[SessionManager] Error:', data.message);
                 if (data.code === 'TOKEN_LIMIT_EXCEEDED') {
@@ -2097,17 +2101,22 @@ export class SessionManager implements ISessionManager {
               }
             });
 
-            // Abort signal handling: resolve with partial response on abort
+            // Abort: cancel on the host, keep the reply as it stands, and read the host's cancelled stream_end for up to 3 s so
+            // this turn's usage is reported (1.39.49 K1; before, the page fell back to the previous reply's usage)
             if (options?.signal) {
               if (options.signal.aborted) { safeResolve(fullResponse); return; }
-              options.signal.addEventListener('abort', () => {
+              onStop = () => {
                 if (this.wsClient) {
                   this.wsClient.sendWithoutResponse({
                     type: 'stream_cancel', session_id: sessionIdStr, reason: 'user_cancelled'
                   }).catch(() => {});
                 }
-                safeResolve(fullResponse);
-              }, { once: true });
+                stoppedAt = fullResponse;
+                clearTimeout(timeout);
+                if (safetyTimeout) clearTimeout(safetyTimeout);
+                safetyTimeout = setTimeout(() => safeResolve(stoppedAt!), 3000);
+              };
+              options.signal.addEventListener('abort', onStop, { once: true });
             }
 
             // Send encrypted message with web search options, images, and thinking
@@ -2115,7 +2124,7 @@ export class SessionManager implements ISessionManager {
               webSearch: search.enabled,
               maxSearches: search.maxSearches,
               searchQueries: search.queries
-            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }).catch((err) => {
+            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }, requestId).catch((err) => {
               console.error('[SessionManager] Failed to send encrypted message:', err);
               safeReject(err);   // 1.39.44 C9: and unsubscribes
             });
@@ -2126,16 +2135,21 @@ export class SessionManager implements ISessionManager {
           let ptChunkCount = 0;
 
           this.refuseIfNoLongerActive(sessionIdStr, session);   // before the listener, so a refusal leaves none (round 5)
+          let ptStoppedAt: string | undefined;   // 1.39.49 K1: the reply as it stood at Stop
+          let ptStopDone: (() => void) | undefined;
           const unsubscribe = this.wsClient.onMessage(async (data: any) => {
 
             if (data.type === 'stream_chunk' && data.content) {
+              if (ptStoppedAt !== undefined) return;   // after Stop: not part of the reply
               ptChunkCount++;
               onToken(data.content);
               fullResponse += data.content;
             } else if (data.type === 'response') {
+              if (ptStoppedAt !== undefined) return;
               fullResponse = data.content || fullResponse;
             } else if (data.type === 'stream_end') {
               this._processStreamEnd(data, ptChunkCount, session, options);
+              ptStopDone?.();   // after Stop: the cancelled turn's usage is read, the call ends (K1)
             } else if (data.type === 'session_completed') {
             }
           });
@@ -2186,8 +2200,10 @@ export class SessionManager implements ISessionManager {
                       type: 'stream_cancel', session_id: sessionIdStr, reason: 'user_cancelled'
                     }).catch(() => {});
                   }
-                  unsubscribe();
-                  res(fullResponse);
+                  // Read the cancelled stream_end for up to 3 s, so this turn's usage is reported (1.39.49 K1)
+                  ptStoppedAt = fullResponse;
+                  const wait = setTimeout(() => ptStopDone?.(), 3000);
+                  ptStopDone = () => { clearTimeout(wait); ptStopDone = undefined; unsubscribe(); res(ptStoppedAt!); };
                 };
                 options.signal!.addEventListener('abort', onAbort, { once: true });
                 sendMessagePromise.then(result => {
@@ -2196,6 +2212,7 @@ export class SessionManager implements ISessionManager {
                   res(result);
                 }).catch(err => {
                   options.signal!.removeEventListener('abort', onAbort);
+                  if (ptStoppedAt !== undefined) { ptStopDone?.(); return; }   // after Stop: the reply as it stood (1.39.49 review)
                   unsubscribe();
                   rej(err);
                 });
@@ -2260,11 +2277,12 @@ export class SessionManager implements ISessionManager {
 
           // Send encrypted message with web search options, images, and thinking
           this.refuseIfNoLongerActive(sessionIdStr, session);   // 1.39.21: the session may have been found settled since the gate (review round 4)
+          const requestId = SessionManager.newRequestId();   // 1.39.47 R1
           await this.sendEncryptedMessage(sessionIdStr, prompt, {
             webSearch: search.enabled,
             maxSearches: search.maxSearches,
             searchQueries: search.queries
-          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed });
+          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }, requestId);
 
           // Wait for encrypted response (non-streaming) - MUST accumulate chunks!
           let accumulatedResponse = '';  // Accumulate chunks even in non-streaming mode
@@ -2310,6 +2328,7 @@ export class SessionManager implements ISessionManager {
             let safetyTimeoutNs: ReturnType<typeof setTimeout> | undefined;
 
             const unsubscribe = this.wsClient!.onMessage(async (data: any) => {
+              if (SessionManager.namesOtherRequest(data, requestId)) return;
               // Skip processing if already resolved
               if (isResolved) return;
 
@@ -2460,27 +2479,37 @@ export class SessionManager implements ISessionManager {
         return response;
       }
     } catch (error: any) {
-      if (error instanceof ContextLimitError) throw error;
-      if (error?.code === 'SESSION_AUTH_DENIED') throw error;   // 8.54.0 vault gate: the caller branches on this code
-      // The host's image refusals (node 8.67.2) under their own codes, from the encrypted and plaintext paths (1.39.36 I3)
-      const imageRefusal = imageInputRefusal(error);
-      if (imageRefusal) throw imageRefusal;
-      // The SDK's own host-gate and region refusals keep their codes (1.39.27)
-      if (HOST_GATE_CODES.has(error?.code) || error?.code === 'WEB_SEARCH_REFUSED_IN_REGION') throw error;
-      // 1.39.21: the settled-session refusals reach the caller as themselves (open a new session / retry the read)
-      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_STATUS_UNREADABLE') throw error;
-      // The node's SESSION_SETTLED refusal (1.39.22 N2): the encrypted paths reject REQUEST_ERROR with its nodeCode, the
-      // plaintext path WS_REQUEST_ERROR carrying the node frame
-      if (SessionManager.isSettledRefusal(error)) {
-        this.markSettledByNode(sessionIdStr, 'refused');
-        throw this.settledByNodeError(sessionIdStr, error?.details?.originalError);
-      }
-      throw new SDKError(
+      throw this.typedChatError(error, sessionIdStr) ?? new SDKError(
         `Failed to send prompt via WebSocket: ${error.message}`,
         'WS_PROMPT_ERROR',
         { originalError: error }
       );
     }
+  }
+
+  /**
+   * A chat failure that reaches the caller as itself (moved out of sendPromptStreaming in 1.39.48, shared with
+   * sendMessagesStreaming), else undefined for the caller's own wrapping.
+   */
+  private typedChatError(error: any, sessionIdStr: string): Error | undefined {
+    if (error instanceof ContextLimitError) return error;
+    if (error?.code === 'SESSION_AUTH_DENIED') return error;   // 8.54.0 vault gate: the caller branches on this code
+    // The host's image refusals (node 8.67.2) under their own codes, from the encrypted and plaintext paths (1.39.36 I3)
+    const imageRefusal = imageInputRefusal(error);
+    if (imageRefusal) return imageRefusal;
+    const toolsRefusal = toolCallingRefusal(error);   // node 8.70.0 qwen4 hosts (1.39.47 T1); 8.71.0 invalid request (1.39.48)
+    if (toolsRefusal) return toolsRefusal;
+    // The SDK's own host-gate and region refusals keep their codes (1.39.27)
+    if (HOST_GATE_CODES.has(error?.code) || error?.code === 'WEB_SEARCH_REFUSED_IN_REGION') return error;
+    // 1.39.21: the settled-session refusals reach the caller as themselves (open a new session / retry the read)
+    if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_STATUS_UNREADABLE') return error;
+    // The node's SESSION_SETTLED refusal (1.39.22 N2): the encrypted paths reject REQUEST_ERROR with its nodeCode, the
+    // plaintext path WS_REQUEST_ERROR carrying the node frame
+    if (SessionManager.isSettledRefusal(error)) {
+      this.markSettledByNode(sessionIdStr, 'refused');
+      return this.settledByNodeError(sessionIdStr, error?.details?.originalError);
+    }
+    return undefined;
   }
 
   // =============================================================================
@@ -3165,7 +3194,8 @@ export class SessionManager implements ISessionManager {
     },
     images?: ImageAttachment[],
     thinking?: import('../types').ThinkingMode,
-    sampling?: { temperature?: number; maxTokens?: number | null; seed?: number }
+    sampling?: { temperature?: number; maxTokens?: number | null; seed?: number },
+    requestId: string = SessionManager.newRequestId()
   ): Promise<void> {
 
     // Validate images before encryption (fail fast)
@@ -3173,40 +3203,7 @@ export class SessionManager implements ISessionManager {
       validateImageAttachments(images);
     }
 
-    if (!this.sessionKey) {
-      throw new SDKError(
-        'Session key not available for encrypted messaging',
-        'SESSION_KEY_NOT_AVAILABLE'
-      );
-    }
-
-    if (!this.encryptionManager) {
-      throw new SDKError(
-        'EncryptionManager not available for encrypted messaging',
-        'ENCRYPTION_NOT_AVAILABLE'
-      );
-    }
-
-    if (!this.wsClient) {
-      throw new SDKError(
-        'WebSocket client not available',
-        'WEBSOCKET_NOT_AVAILABLE'
-      );
-    }
-
-    // The frame's target is the session this call was made FOR — never derived
-    // by scanning for "the" active session. With two registered active sessions
-    // (e.g. a stalled setup that completed on-chain after queued wallet
-    // approvals and was abandoned), a first-active scan stamps the zombie's id
-    // on a frame encrypted under the real session's key, and the node rightly
-    // rejects it: that connection's key is registered for the other session.
-    const currentSession = this.sessions.get(sessionId);
-    if (!currentSession) {
-      throw new SDKError(
-        `Session ${sessionId} not found for encrypted messaging`,
-        'SESSION_NOT_FOUND'
-      );
-    }
+    const currentSession = this.encryptedSendTarget(sessionId);
 
     try {
       // Build structured JSON payload (node v8.15.3+)
@@ -3234,41 +3231,13 @@ export class SessionManager implements ISessionManager {
         structuredPayload.search_queries = webSearchOptions.searchQueries;
       }
 
-      // Encrypt with the key of the session this frame is STAMPED for, and
-      // advance that session's own replay counter. Using the legacy shared
-      // fields here meant the stamp and the key could name different sessions
-      // whenever another flow inited in between.
-      const plaintext = JSON.stringify(structuredPayload);
-      // Over the host's socket limit the host closes the socket, not refuses: refuse here, before the index moves (1.39.46 R1)
-      if (images && images.length > 0) refuseOversizeImageMessage(plaintext);
-      const outSessionId = sessionId;
-      const scoped = this.sessionCrypto.get(outSessionId);
-      const encryptKey = scoped?.key ?? this.sessionKey;
-      const outIndex = scoped ? scoped.messageIndex++ : this.messageIndex++;
-      console.warn(`[SDK:wire] encrypt session=${outSessionId} idx=${outIndex} fp=${this.wireFp(encryptKey)} src=${scoped ? 'scoped' : 'legacy'}`);
-      const payload = this.encryptionManager.encryptMessage(
-        encryptKey,
-        plaintext,
-        outIndex
-      );
-
-      // Wrap payload with message structure (per docs lines 498-508)
-      // Use sendWithoutResponse to avoid conflicting handlers (v1.3.28 fix)
-      const messageToSend: any = {
-        type: 'encrypted_message',
-        session_id: outSessionId,
-        id: `${Date.now()}-${Math.random().toString(36).substring(7)}`,
-        payload: payload
-      };
-
-      // Add web search fields if provided (v8.7.5+ - works with WebSocket streaming)
-      if (webSearchOptions) {
-        messageToSend.web_search = webSearchOptions.webSearch;
-        messageToSend.max_searches = webSearchOptions.maxSearches;
-        messageToSend.search_queries = webSearchOptions.searchQueries;
-      }
-
-      await this.wsClient.sendWithoutResponse(messageToSend);
+      await this.sealAndSendEncrypted(sessionId, structuredPayload, requestId, {
+        sizeGuard: !!(images && images.length > 0),
+        // Web search fields (v8.7.5+ - works with WebSocket streaming), on the outer frame as before
+        outer: webSearchOptions
+          ? { web_search: webSearchOptions.webSearch, max_searches: webSearchOptions.maxSearches, search_queries: webSearchOptions.searchQueries }
+          : undefined,
+      });
 
     } catch (error: any) {
       // Re-throw SDKErrors (validation, encryption) without wrapping
@@ -3280,6 +3249,306 @@ export class SessionManager implements ISessionManager {
         { originalError: error }
       );
     }
+  }
+
+  /**
+   * One tool-calling turn done by the host (wire contract v1, node 8.71.0; 1.39.48): OpenAI-shaped `messages` and
+   * `tools` go in the encrypted payload, the host renders them with its model's own chat template, and the reply comes
+   * back parsed. The caller holds the conversation and sends all of it each time; nothing is logged here.
+   *
+   * - Refused before anything is sent (TOOL_CALLING_UNAVAILABLE, `source: 'sdk'`) unless the session is encrypted, has
+   *   no LoRA adapter, and its host says `capabilities.toolCalling` true. A host that has not said so would take the
+   *   payload as a prompt and bill it.
+   * - Every encrypted object of the turn is decrypted with an AAD built here from the request id and its place; the
+   *   frame's aadHex is never read. One that does not verify ends the turn (DECRYPTION_FAILED).
+   * - `handlers.onDelta` gets the host's changes, for display only. Act on calls from `message` only. `message` is
+   *   absent on cancel and on an engine failure; on `parse: 'failed'` run your own parser on `rawText`.
+   *
+   * @throws SDKError TOOL_CALLING_UNAVAILABLE / TOOL_CALLING_INVALID_REQUEST (the host's refusals, typed), IMAGE_INPUT_*,
+   *   ContextLimitError (TOKEN_LIMIT_EXCEEDED: shorten the conversation), DECRYPTION_FAILED, TOOL_CALLING_PROTOCOL_ERROR
+   */
+  async sendMessagesStreaming(
+    sessionId: bigint,
+    request: ToolCallingRequest,
+    handlers: ToolCallingHandlers = {},
+    options: ToolCallingOptions = {},
+  ): Promise<ToolCallingTurn> {
+    if (!this.initialized) throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
+    const sessionIdStr = sessionId.toString();
+    const session = this.sessions.get(sessionIdStr);
+    if (!session) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
+    this.refuseIfNoLongerActive(sessionIdStr, session);
+    // What the SDK can refuse on its own goes first: nothing is contacted for a request it would not send
+    const payload = buildToolCallingPayload(request, {
+      model: session.model, maxTokens: options.maxTokens, temperature: options.temperature, seed: options.seed, thinking: options.thinking,
+    });
+    if (request.images && request.images.length > 0) validateImageAttachments(request.images);
+    const endpoint = this.requireEndpoint(session, sessionId);
+    const unavailable = (why: string) => new SDKError(`${why} Nothing was sent or billed.`, TOOL_CALLING_UNAVAILABLE,
+      { source: 'sdk', retryable: false, sessionId: sessionIdStr });
+    if (!session.encryption) throw unavailable('Tool calling by the host needs an encrypted session.');
+    if (session.lora !== undefined) throw unavailable('Tool calling answers with the base model only, and this session has a LoRA adapter.');
+    if ((await this.toolCallingSupportFor(sessionIdStr, endpoint)) !== 'supported') {
+      throw unavailable('This host has not said it does tool calling (capabilities.toolCalling in /v1/version).');
+    }
+    await this.refuseIfSettledOnChain(sessionIdStr, session);
+    try {
+      await this.prepareSharedSocket(sessionIdStr, session, endpoint);
+      await this.ensureEncryptedInit(sessionId, sessionIdStr, session, options.onSessionInit);
+      session.lastTokenUsage = undefined;   // this turn's usage, or none: never the last reply's (1.39.49 K2)
+      this.refuseIfNoLongerActive(sessionIdStr, session);
+      return await this.runToolCallingTurn(sessionIdStr, session, payload, handlers, options);
+    } catch (error: any) {
+      const typed = this.typedChatError(error, sessionIdStr);
+      if (typed) throw typed;
+      if (error instanceof SDKError && TOOL_TURN_OWN_CODES.has(error.code)) throw error;
+      throw new SDKError(`Failed to send the tool-calling turn via WebSocket: ${error.message}`, 'WS_PROMPT_ERROR', { originalError: error });
+    }
+  }
+
+  /** Whether the session's host does tool calling (contract v1 section 2): read once per session once the host answers. */
+  async getToolCallingSupport(sessionId: bigint): Promise<ToolCallingSupport> {
+    const sessionIdStr = sessionId.toString();
+    const session = this.sessions.get(sessionIdStr);
+    if (!session) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
+    return this.toolCallingSupportFor(sessionIdStr, this.requireEndpoint(session, sessionId));
+  }
+
+  private async toolCallingSupportFor(sessionIdStr: string, endpoint: string): Promise<ToolCallingSupport> {
+    const known = this.toolCallingBySession.get(sessionIdStr);
+    if (known !== undefined) return known;
+    const read = await readToolCallingSupport(SessionManager.nodeRestBase(endpoint));
+    if (read.answered) this.toolCallingBySession.set(sessionIdStr, read.support);
+    return read.support;
+  }
+
+  /** The frames of one messages turn, decrypted under the AADs of contract 4.3 (1.39.48). */
+  private runToolCallingTurn(
+    sessionIdStr: string, session: SessionState, payload: Record<string, unknown>, handlers: ToolCallingHandlers, options: ToolCallingOptions,
+  ): Promise<ToolCallingTurn> {
+    const requestId = SessionManager.newRequestId();   // before the listener: it knows its own frames (1.39.47 R1)
+    const em = this.encryptionManager!;
+    const key = this.sessionCrypto.get(sessionIdStr)?.key ?? this.sessionKey!;
+    const open = (sealed: any, aad: string): string => {
+      try { return em.decryptWithAad(key, sealed, aad); } catch (err: any) {
+        throw new SDKError(`Failed to decrypt a tool-calling frame (${aad.split('_')[0]}): ${err?.message ?? err}`, 'DECRYPTION_FAILED', { originalError: err });
+      }
+    };
+    // The page's callbacks must not be able to stop the turn
+    const tell = (fn: (() => void) | undefined) => { if (fn) { try { fn(); } catch (err) { console.warn('[SessionManager] tool-calling handler threw:', err); } } };
+    return new Promise<ToolCallingTurn>((resolve, reject) => {
+      let rawText = '';
+      let chunks = 0;   // also the index the next chunk must carry: the host counts from 0, one per chunk (review round 1)
+      let message: ToolCallingFinalMessage | undefined;
+      let finishReason: string | undefined;
+      let settled = false;
+      let sent = false;
+      let safety: ReturnType<typeof setTimeout> | undefined;
+      let timeout = setTimeout(() => stop(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT')), firstResponseTimeoutMs(180000, false));
+      // Ending the turn leaves nothing running or listening (review round 1): timers, the listener, the waiter, the abort
+      // listener; and where WE end a turn the host is still generating, it is told to stop (it would bill the rest and
+      // drop the next turn's frame while it streams).
+      // Stop: cancel on the host and read its cancelled stream_end for up to 3 s, for this turn's usage (1.39.49 K1)
+      let stopped = false;
+      const onAbort = () => {
+        cancelHost();
+        stopped = true;
+        clearTimeout(timeout);
+        if (safety) clearTimeout(safety);
+        safety = setTimeout(() => finish(true), 3000);
+      };
+      const done = () => {
+        settled = true;
+        clearTimeout(timeout);
+        if (safety) clearTimeout(safety);
+        unsubscribe();
+        unregisterWaiter();
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+      const cancelHost = () => {
+        if (sent) this.wsClient?.sendWithoutResponse({ type: 'stream_cancel', session_id: sessionIdStr, reason: 'user_cancelled' }).catch(() => {});
+      };
+      // After Stop the turn ends as cancelled, whatever happens in the wait (1.39.49 review)
+      const fail = (err: Error) => { if (stopped) { finish(true); return; } if (!settled) { done(); reject(err); } };   // the host ended the turn itself
+      const stop = (err: Error) => { if (!settled) { cancelHost(); fail(err); } };        // we end it: the host is told
+      const finish = (cancelled: boolean) => { if (!settled) { done(); resolve({ message, rawText, finishReason, cancelled }); } };
+      const unregisterWaiter = this.registerEncryptedWaiter(fail);   // the socket was replaced: nothing to tell
+      const unsubscribe = this.wsClient!.onMessage((data: any) => {
+        if (settled || SessionManager.namesOtherRequest(data, requestId) || !this.frameTargetsSession(data, sessionIdStr)) return;
+        try {
+          if (data.type === 'encrypted_chunk') {
+            if (stopped) return;   // after Stop: not part of the turn
+            clearTimeout(timeout);
+            timeout = setTimeout(() => stop(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT')), 60000);
+            const index = data.payload?.index;
+            if (index !== chunks) {
+              throw new SDKError(`A tool-calling chunk came with index ${String(index)} where ${chunks} was next (repeated, skipped or out of order)`, 'TOOL_CALLING_PROTOCOL_ERROR');
+            }
+            chunks++;
+            const text = chunkRawText(open(data.payload, aadChunk(index, requestId)), data);
+            if (text) { rawText += text; tell(handlers.onToken && (() => handlers.onToken!(text))); }
+            if (data.payload.parsed) {
+              for (const change of readChanges(open(data.payload.parsed, aadParsed(index, requestId)))) tell(handlers.onDelta && (() => handlers.onDelta!(change)));
+            }
+          } else if (data.type === 'encrypted_response') {
+            if (stopped) return;   // the caller stopped: a cancelled turn has no message
+            open(data.payload, aadResponse(requestId));   // the word itself binds the response to this request
+            if (data.payload?.message) message = readFinalMessage(open(data.payload.message, aadMessage(requestId)));
+            // stream_end follows; if it is lost, the reply is complete all the same (as on the prompt path, 3 s)
+            safety = setTimeout(() => finish(false), 3000);
+          } else if (data.type === 'stream_end') {
+            finishReason = typeof data.finish_reason === 'string' ? data.finish_reason : undefined;
+            tell(() => this._processStreamEnd(data, chunks, session, options as any));   // the page's usage callback cannot fail the turn
+            finish(stopped || data.finish_reason === 'cancelled' || data.reason === 'cancelled');
+          } else if (data.type === 'error') {
+            if (data.code === 'TOKEN_LIMIT_EXCEEDED') {
+              fail(new ContextLimitError(data.message || 'The conversation exceeds the context window', data.prompt_tokens ?? 0, data.context_window_size ?? 0));
+            } else {
+              // The host no longer does tool calling (it loaded another model): what it said before is no longer kept
+              if (data.code === TOOL_CALLING_UNAVAILABLE) this.toolCallingBySession.delete(sessionIdStr);
+              fail(new SDKError(data.message || 'Request failed', data.code === 'SESSION_AUTH_DENIED' ? 'SESSION_AUTH_DENIED' : 'REQUEST_ERROR', { nodeCode: data.code, sessionId: data.session_id }));
+            }
+          }
+        } catch (err: any) {
+          stop(err);
+        }
+      });
+      if (options.signal) {
+        if (options.signal.aborted) { finish(true); return; }   // nothing sent: nothing to cancel
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      sent = true;   // from here a cancel reaches the host after the message
+      this.sealAndSendEncrypted(sessionIdStr, payload, requestId, { sizeGuard: Array.isArray(payload.images) }).catch(fail);
+    });
+  }
+
+  /**
+   * The shared socket for this session's host, connected and with its handlers; a socket of another session is closed
+   * first. The settled check runs again after, as the setup may have replaced a dropped connection (moved out of
+   * sendPromptStreaming in 1.39.48, shared with sendMessagesStreaming).
+   */
+  private async prepareSharedSocket(sessionIdStr: string, session: SessionState, endpoint: string): Promise<void> {
+    // Get WebSocket URL from endpoint
+    const wsUrl = endpoint.includes('ws://') || endpoint.includes('wss://')
+      ? endpoint 
+      : endpoint.replace('http://', 'ws://').replace('https://', 'wss://') + '/v1/ws';
+
+    // Force new WebSocket if session changed (old connection belongs to previous session)
+    if (this.wsClient && this.wsSessionId && this.wsSessionId !== sessionIdStr) {
+      this.markMaySettle(this.wsSessionId);   // its connection closes: the node may settle it (1.39.21 S1)
+      try { await this.wsClient.disconnect(); } catch (_) { /* ignore */ }
+      this.wsClient = undefined;
+      this.wsSessionId = undefined;
+      this.sessionKey = undefined;
+      this.messageIndex = 0;
+    }
+
+    // Initialize WebSocket client if not already connected
+    if (!this.wsClient || !this.wsClient.isConnected()) {
+      // A dead shared client being replaced: its session's connection closed (1.39.21 S1)
+      if (this.wsClient) this.markMaySettle(this.wsSessionId);
+      this.wsClient = new WebSocketClient(wsUrl, this.sharedSocketOptions(session));
+      // Owned from creation, so ending another session never closes it while it connects (Milestone B review M3)
+      this.wsSessionId = sessionIdStr;
+      this.watchConnectionIdentity(this.wsClient);
+      await this.wsClient.connect();
+
+      // Set up global RAG message handlers
+      this._setupRAGMessageHandlers();
+
+      // Set up global web search message handlers (Phase 5.2-5.3)
+      this._setupWebSearchMessageHandlers();
+
+      // Set up global session status handler (Phase 14.3)
+      this._setupSessionStatusHandler();
+    }
+
+    // Again after the socket setup, which may have replaced a dropped connection (1.39.21 S1/S2)
+    await this.refuseIfSettledOnChain(sessionIdStr, session);
+  }
+
+  /**
+   * Re-init before each prompt, except where the node keeps the key for the connection (Milestone B D38): a re-init
+   * mid-stream replaces the key a reply on this session is still decrypted with. Then the page hears what the host said
+   * at the session's latest acked init (1.39.39). Moved out of sendPromptStreaming in 1.39.48.
+   */
+  private async ensureEncryptedInit(
+    sessionId: bigint, sessionIdStr: string, session: SessionState, onSessionInit?: PromptOptions['onSessionInit'],
+  ): Promise<void> {
+    if (!(await this.sharedConnectionHoldsKey(sessionIdStr))) {
+      // Send encrypted session init
+      const config: ExtendedSessionConfig = {
+        chainId: session.chainId,
+        host: session.provider,
+        modelId: session.model,
+        endpoint: session.endpoint,
+        paymentMethod: 'deposit',
+        encryption: true,
+        lora: session.lora,          // E.3: a re-init MUST re-send it
+        onServeBackError: session.onServeBackError,
+      };
+      await this.sendEncryptedInit(this.wsClient!, config, sessionId, session.jobId);
+    }
+    // Before the prompt frame: what the host said at the session's latest acked init (1.39.39) — this call's, or an
+    // earlier one's where the connection keeps the key, or one a vector upload or an image ran. The page's callback
+    // must not be able to stop a prompt.
+    const initInfo = this.getSessionInitInfo(sessionIdStr);
+    if (initInfo && onSessionInit) {
+      try { onSessionInit(initInfo); } catch (err) { console.warn('[SessionManager] onSessionInit threw:', err); }
+    }
+  }
+
+  /**
+   * The checks every encrypted chat frame needs, and the session it is FOR (1.39.48: shared by the prompt and the
+   * messages paths). The frame's target is the session this call was made for — never derived by scanning for "the"
+   * active session: with two registered active sessions (e.g. a stalled setup that completed on-chain after queued
+   * wallet approvals and was abandoned), a first-active scan stamps the zombie's id on a frame encrypted under the real
+   * session's key, and the node rightly rejects it.
+   */
+  private encryptedSendTarget(sessionId: string): SessionState {
+    if (!this.sessionKey) {
+      throw new SDKError('Session key not available for encrypted messaging', 'SESSION_KEY_NOT_AVAILABLE');
+    }
+    if (!this.encryptionManager) {
+      throw new SDKError('EncryptionManager not available for encrypted messaging', 'ENCRYPTION_NOT_AVAILABLE');
+    }
+    if (!this.wsClient) {
+      throw new SDKError('WebSocket client not available', 'WEBSOCKET_NOT_AVAILABLE');
+    }
+    const currentSession = this.sessions.get(sessionId);
+    if (!currentSession) {
+      throw new SDKError(`Session ${sessionId} not found for encrypted messaging`, 'SESSION_NOT_FOUND');
+    }
+    return currentSession;
+  }
+
+  /**
+   * Encrypt `structuredPayload` and send it as one `encrypted_message` with `requestId` (1.39.48: shared by the prompt
+   * and the messages paths). The key is that of the session the frame is STAMPED for, and that session's own replay
+   * counter advances: the legacy shared fields could name different sessions whenever another flow inited in between.
+   * `sizeGuard`: refuse a message over the host's socket limit before the index moves (1.39.46 R1).
+   */
+  private async sealAndSendEncrypted(
+    sessionId: string, structuredPayload: Record<string, unknown>, requestId: string,
+    opts: { sizeGuard: boolean; outer?: Record<string, unknown> },
+  ): Promise<void> {
+    this.encryptedSendTarget(sessionId);
+    const plaintext = JSON.stringify(structuredPayload);
+    // Over the host's socket limit the host closes the socket, not refuses: refuse here, before the index moves (1.39.46 R1)
+    if (opts.sizeGuard) refuseOversizeImageMessage(plaintext);
+    const scoped = this.sessionCrypto.get(sessionId);
+    const encryptKey = scoped?.key ?? this.sessionKey!;
+    const outIndex = scoped ? scoped.messageIndex++ : this.messageIndex++;
+    console.warn(`[SDK:wire] encrypt session=${sessionId} idx=${outIndex} fp=${this.wireFp(encryptKey)} src=${scoped ? 'scoped' : 'legacy'}`);
+    const payload = this.encryptionManager!.encryptMessage(encryptKey, plaintext, outIndex);
+    // Wrap payload with message structure; sendWithoutResponse avoids conflicting handlers (v1.3.28 fix)
+    await this.wsClient!.sendWithoutResponse({
+      type: 'encrypted_message',
+      session_id: sessionId,
+      id: requestId,   // echoed on this message's frames; the listener ignores another request's (1.39.47 R1)
+      payload,
+      ...(opts.outer ?? {}),
+    });
   }
 
   /**
@@ -3629,8 +3898,8 @@ export class SessionManager implements ISessionManager {
         { role: 'assistant', content: fullResponse, timestamp: Date.now() },
       ]).catch(err => console.warn('[SessionManager] Failed to store the exchange:', err));
     } catch (error: any) {
-      // The node's REST refusals reach the caller as themselves (1.39.23 R2)
-      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED') throw error;
+      // The node's REST refusals reach the caller as themselves (1.39.23 R2; tools 1.39.47 T1)
+      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED' || error?.code === TOOL_CALLING_UNAVAILABLE) throw error;
       throw new SDKError(
         `Failed to stream response: ${error.message}`,
         'STREAM_ERROR',
@@ -3790,6 +4059,7 @@ export class SessionManager implements ISessionManager {
     this.settledByNode.clear();
     this.lastGatedAt.clear();
     this.imageInputBySession.clear();
+    this.toolCallingBySession.clear();   // 1.39.48 review round 1
     this.sessionInitInfo.clear();
     if (this.wsClient?.isConnected()) {
       this.wsClient.disconnect();

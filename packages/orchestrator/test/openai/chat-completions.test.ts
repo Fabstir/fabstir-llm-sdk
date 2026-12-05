@@ -13,6 +13,7 @@ const createdSDKs: any[] = [];
 function createSDK() {
   const sessionManager = {
     startSession: vi.fn().mockResolvedValue({ sessionId: 7n, jobId: 7n }),
+    getToolCallingSupport: vi.fn(async () => 'unknown'),   // a host without tool calling: today's path
     sendPromptStreaming: vi.fn().mockResolvedValue('<think>reasoning</think>Hello there'),
     endSession: vi.fn().mockResolvedValue(undefined),
   };

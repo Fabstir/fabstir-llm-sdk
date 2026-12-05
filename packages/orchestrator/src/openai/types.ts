@@ -13,7 +13,7 @@ export interface OpenAIToolCall {
 }
 
 export interface OpenAIChatMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
+  role: 'system' | 'developer' | 'user' | 'assistant' | 'tool';
   content: string | OpenAIContentPart[] | null;
   name?: string;
   tool_calls?: OpenAIToolCall[];
@@ -42,6 +42,8 @@ export interface OpenAIChatRequest {
   tool_choice?: string | object;
   /** The sampling seed, passed through (0.9.4). */
   seed?: number;
+  /** Passed to a host that does tool calling (0.10.0); false asks for one call at a time. */
+  parallel_tool_calls?: boolean;
   /** OpenAI's web-search request on chat completions: its presence asks for web search (0.9.3 F3). */
   web_search_options?: object;
 }
