@@ -34,8 +34,8 @@ vi.mock('pdfjs-dist', () => ({
   GlobalWorkerOptions: { workerSrc: '' }
 }));
 
-// Mock mammoth
-vi.mock('mammoth', () => ({
+// Mock mammoth (CommonJS: importers get `default` only, as in webpack/esbuild/Node — 1.39.43)
+vi.mock('mammoth', () => ({ default: {
   extractRawText: vi.fn(({ arrayBuffer }) => {
     const size = arrayBuffer.byteLength;
     if (size < 20) {
@@ -48,7 +48,7 @@ vi.mock('mammoth', () => ({
       return Promise.resolve({ value: 'This is extracted text from DOCX document.' });
     }
   })
-}));
+} }));
 
 describe('Document Text Extraction', () => {
   let DocumentManager: any;

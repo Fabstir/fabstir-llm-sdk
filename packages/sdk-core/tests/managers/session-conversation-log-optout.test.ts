@@ -219,6 +219,9 @@ describe('SDK_CAPABILITIES (D22)', () => {
       maxTokensNoLimit: true,
       promptImageIntentOptOut: true,
       promptSeed: true,
+      docxExtraction: true,
+      hostHistoryCompaction: true,
+      nativeImageInput: true,
     });
   });
 });

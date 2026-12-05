@@ -1,6 +1,6 @@
 {
   "name": "@fabstir/sdk-core",
-  "version": "1.39.42",
+  "version": "1.39.46",
   "description": "Browser-compatible core SDK for Fabstir P2P LLM marketplace",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -43,8 +43,8 @@
     "build": "pnpm run build:clean && pnpm run build:esm && pnpm run build:cjs && pnpm run build:types",
     "prepack": "node scripts/check-pack-deps.mjs && node scripts/check-region-signer.mjs",
     "build:clean": "rimraf dist",
-    "build:esm": "node scripts/esbuild-define.mjs src/index.ts --bundle --format=esm --platform=browser --target=es2020 --supported:class-private-field=false --supported:bigint=true --outfile=dist/index.mjs --external:@huggingface/tokenizers --external:ethers --external:@base-org/account --external:url --external:path --external:node:* --external:crypto --external:fs --external:stream --external:http --external:https --external:zlib --external:net --external:tls --external:assert --external:@julesl23/s5js --external:canvas --external:pdfjs-dist",
-    "build:cjs": "node scripts/esbuild-define.mjs src/index.ts --bundle --format=cjs --platform=node --target=es2020 --outfile=dist/index.js --external:@huggingface/tokenizers --external:ethers --external:@base-org/account --external:@julesl23/s5js --external:canvas --external:pdfjs-dist",
+    "build:esm": "node scripts/esbuild-define.mjs src/index.ts --bundle --format=esm --platform=browser --target=es2020 --supported:class-private-field=false --supported:bigint=true --outfile=dist/index.mjs --external:mammoth --external:@huggingface/tokenizers --external:ethers --external:@base-org/account --external:url --external:path --external:node:* --external:crypto --external:fs --external:stream --external:http --external:https --external:zlib --external:net --external:tls --external:assert --external:@julesl23/s5js --external:canvas --external:pdfjs-dist",
+    "build:cjs": "node scripts/esbuild-define.mjs src/index.ts --bundle --format=cjs --platform=node --target=es2020 --outfile=dist/index.js --external:mammoth --external:@huggingface/tokenizers --external:ethers --external:@base-org/account --external:@julesl23/s5js --external:canvas --external:pdfjs-dist",
     "build:submodules": "pnpm run build:embeddings:esm && pnpm run build:embeddings:cjs && pnpm run build:managers:esm && pnpm run build:managers:cjs",
     "build:embeddings:esm": "esbuild src/embeddings/index.ts --bundle --format=esm --platform=browser --target=es2020 --outfile=dist/embeddings/index.mjs --external:@huggingface/tokenizers --external:ethers --external:@base-org/account --external:openai --external:cohere-ai --external:crypto --external:node:*",
     "build:embeddings:cjs": "esbuild src/embeddings/index.ts --bundle --format=cjs --platform=node --target=es2020 --outfile=dist/embeddings/index.js --external:@huggingface/tokenizers --external:ethers --external:@base-org/account --external:openai --external:cohere-ai",

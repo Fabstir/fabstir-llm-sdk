@@ -19,7 +19,7 @@ import { HostManager } from '../../src/managers/HostManager';
 import { RegionPolicy } from '../../src/utils/region-policy';
 import { SDKError } from '../../src/types';
 import { SDK_CAPABILITIES } from '../../src/capabilities';
-import { readImageInputSupport } from '../../src/utils/host-image-input';
+import { readImageInputSupport, imageInputRefusal, IMAGE_INPUT_CODES } from '../../src/utils/host-image-input';
 import { FakeWs, makeFakeEncryptionManager, fakeHostManager } from '../helpers/session-doubles';
 
 const HOST = '0x' + '4'.repeat(40);
@@ -189,6 +189,128 @@ describe('the host\'s image refusals are typed errors (I3)', () => {
     const { mgr, ws } = manager({ features: [] });
     hostRefuses(mgr, ws, 'SOMETHING_ELSE');
     await expect(mgr.sendPromptStreaming(A, 'hi', () => {})).rejects.toMatchObject({ code: 'WS_PROMPT_ERROR' });
+  });
+});
+
+describe('IMAGE_INPUT_BUSY (1.39.46 V1/V2; node 8.69.0): typed, and the one image refusal worth retrying', () => {
+  it('B1 encrypted, streaming and not: own code, nodeCode, retryable true, the host\'s message, session still active', async () => {
+    for (const onToken of [() => {}, undefined]) {
+      const { mgr, ws } = manager({ features: [] });
+      hostRefuses(mgr, ws, 'IMAGE_INPUT_BUSY');
+      const err: any = await mgr.sendPromptStreaming(A, 'look', onToken, { images: IMG }).catch((e: any) => e);
+      expect(err).toBeInstanceOf(SDKError);
+      expect(err).toMatchObject({ code: 'IMAGE_INPUT_BUSY', details: expect.objectContaining({ nodeCode: 'IMAGE_INPUT_BUSY', retryable: true }) });
+      expect(err.message).toContain('IMAGE_INPUT_BUSY from the host');
+      expect(mgr.getSession('1433').status).toBe('active');
+    }
+  });
+
+  it('B2 plaintext: the WS_REQUEST_ERROR carrying the frame becomes IMAGE_INPUT_BUSY, retryable', async () => {
+    const { mgr, ws } = manager({ features: [] });
+    mgr.getSession('1433').encryption = false;
+    vi.spyOn(mgr, 'sendPlaintextInit').mockResolvedValue(undefined);
+    const frame = { type: 'error', code: 'IMAGE_INPUT_BUSY', session_id: '1433', message: 'This host is busy reading other images.', id: 'msg-1' };
+    ws.sendMessage = vi.fn(async () => { throw new SDKError('busy', 'WS_REQUEST_ERROR', { originalError: frame }); });
+    const err: any = await mgr.sendPromptStreaming(A, 'look', () => {}, { images: IMG }).catch((e: any) => e);
+    expect(err).toMatchObject({ code: 'IMAGE_INPUT_BUSY', details: expect.objectContaining({ nodeCode: 'IMAGE_INPUT_BUSY', retryable: true }) });
+  });
+
+  it('B2 the frame\'s error_code form is read too', () => {
+    const typed = imageInputRefusal(new SDKError('x', 'WS_REQUEST_ERROR', { originalError: { type: 'error', error_code: 'IMAGE_INPUT_BUSY', message: 'busy' } }));
+    expect(typed).toMatchObject({ code: 'IMAGE_INPUT_BUSY', details: { nodeCode: 'IMAGE_INPUT_BUSY', retryable: true } });
+  });
+
+  it.each(['IMAGE_INPUT_UNAVAILABLE', 'IMAGE_INPUT_FAILED', 'IMAGE_INPUT_TOO_MANY'])('B3 %s stays retryable false', (code) => {
+    const typed = imageInputRefusal(new SDKError('x', 'REQUEST_ERROR', { nodeCode: code }));
+    expect(typed).toMatchObject({ code, details: { nodeCode: code, retryable: false } });
+  });
+
+  it('B4 IMAGE_INPUT_CODES holds exactly the four host refusals', () => {
+    expect([...IMAGE_INPUT_CODES].sort()).toEqual(['IMAGE_INPUT_BUSY', 'IMAGE_INPUT_FAILED', 'IMAGE_INPUT_TOO_MANY', 'IMAGE_INPUT_UNAVAILABLE']);
+  });
+
+  it('B5 a BUSY refusal stores no exchange: sending it again duplicates nothing', async () => {
+    const { mgr, ws } = manager({ features: [] });
+    hostRefuses(mgr, ws, 'IMAGE_INPUT_BUSY');
+    const before = mgr.getSession('1433').responses.length;
+    await mgr.sendPromptStreaming(A, 'look', () => {}, { images: IMG }).catch(() => {});
+    // session.prompts records every prompt once sent, refused or not (pre-existing, every host error); no reply is kept
+    expect(mgr.getSession('1433').responses.length).toBe(before);
+    expect(mgr.storageManager.appendMessages).not.toHaveBeenCalled();
+    expect(mgr.storageManager.storeConversation).not.toHaveBeenCalled();
+  });
+
+  it('B6 an SDKError already coded IMAGE_INPUT_BUSY passes through as itself', () => {
+    const own = new SDKError('busy', 'IMAGE_INPUT_BUSY', { nodeCode: 'IMAGE_INPUT_BUSY', retryable: true });
+    expect(imageInputRefusal(own)).toBe(own);
+  });
+});
+
+describe('review round 1 (1.39.46 R1, R3)', () => {
+  /** Images totalling `chars` base64 characters, in pieces the SDK's per-image cap accepts (one shared string). */
+  const bigImages = (count: number, chars: number) => { const data = 'A'.repeat(chars); return Array.from({ length: count }, () => ({ data, format: 'png' as const })); };
+
+  it('R1 images whose encrypted message would pass the host\'s 128 MiB socket limit: refused before anything is sent', async () => {
+    const { mgr, ws } = manager({ features: [] });
+    const sent = vi.spyOn(ws, 'sendWithoutResponse');
+    const indexBefore = mgr.sessionCrypto.get('1433').messageIndex;
+    const err: any = await mgr.sendEncryptedMessage('1433', 'look', undefined, bigImages(6, 12_000_000)).catch((e: any) => e);
+    expect(err).toBeInstanceOf(SDKError);
+    expect(err).toMatchObject({ code: 'IMAGE_INPUT_TOO_MANY', details: expect.objectContaining({ source: 'sdk', reason: 'MESSAGE_TOO_LARGE', retryable: false }) });
+    expect(err.message).toMatch(/Nothing was sent/);
+    expect(sent).not.toHaveBeenCalled();
+    expect(mgr.sessionCrypto.get('1433').messageIndex).toBe(indexBefore);   // no nonce index spent on a message never sent
+  }, 60_000);
+
+  it('R1 just under the limit is sent as before', async () => {
+    const { mgr, ws } = manager({ features: [] });
+    const sent = vi.spyOn(ws, 'sendWithoutResponse');
+    await mgr.sendEncryptedMessage('1433', 'look', undefined, bigImages(5, 13_000_000));   // 65 M chars: ~130 M on the wire < 134.2 M
+    expect(sent).toHaveBeenCalledTimes(1);
+  }, 60_000);
+
+  it('R1 through sendPromptStreaming the refusal reaches the caller typed, and the session stays active', async () => {
+    const { mgr } = manager({ features: [] });
+    const err: any = await mgr.sendPromptStreaming(A, 'look', () => {}, { images: bigImages(6, 12_000_000) }).catch((e: any) => e);
+    expect(err).toMatchObject({ code: 'IMAGE_INPUT_TOO_MANY', details: expect.objectContaining({ reason: 'MESSAGE_TOO_LARGE' }) });
+    expect(mgr.getSession('1433').status).toBe('active');
+  }, 60_000);
+
+  it('R1 the non-streamed call (no onToken) gets the same typed refusal', async () => {
+    const { mgr } = manager({ features: [] });
+    const err: any = await mgr.sendPromptStreaming(A, 'look', undefined, { images: bigImages(6, 12_000_000) }).catch((e: any) => e);
+    expect(err).toMatchObject({ code: 'IMAGE_INPUT_TOO_MANY', details: expect.objectContaining({ source: 'sdk', reason: 'MESSAGE_TOO_LARGE' }) });
+    expect(mgr.getSession('1433').status).toBe('active');
+  }, 60_000);
+
+  it('R3 plaintext, no onToken: a refused send leaves no usage listener behind', async () => {
+    const { mgr, ws } = manager({ features: [] });
+    mgr.getSession('1433').encryption = false;
+    vi.spyOn(mgr, 'sendPlaintextInit').mockResolvedValue(undefined);
+    ws.sendMessage = vi.fn(async () => { throw new SDKError('no', 'WS_REQUEST_ERROR', { originalError: { type: 'error', code: 'IMAGE_INPUT_UNAVAILABLE', session_id: '1433' } }); });
+    const onTokenUsage = vi.fn();
+    const err: any = await mgr.sendPromptStreaming(A, 'look', undefined, { images: IMG, onTokenUsage }).catch((e: any) => e);
+    expect(err.code).toBe('IMAGE_INPUT_UNAVAILABLE');
+    ws.emit({ type: 'stream_end', session_id: '1433', reason: 'error', tokens_used: 0 });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(onTokenUsage).not.toHaveBeenCalled();
+    expect(mgr.getLastTokenUsage(A)).toBeUndefined();
+  });
+
+  it('R3 plaintext, streamed (onToken): a refused send leaves no chunk or usage listener behind', async () => {
+    const { mgr, ws } = manager({ features: [] });
+    mgr.getSession('1433').encryption = false;
+    vi.spyOn(mgr, 'sendPlaintextInit').mockResolvedValue(undefined);
+    ws.sendMessage = vi.fn(async () => { throw new SDKError('no', 'WS_REQUEST_ERROR', { originalError: { type: 'error', code: 'IMAGE_INPUT_UNAVAILABLE', session_id: '1433' } }); });
+    const onToken = vi.fn();
+    const onTokenUsage = vi.fn();
+    const err: any = await mgr.sendPromptStreaming(A, 'look', onToken, { images: IMG, onTokenUsage }).catch((e: any) => e);
+    expect(err.code).toBe('IMAGE_INPUT_UNAVAILABLE');
+    ws.emit({ type: 'stream_chunk', session_id: '1433', content: 'a later turn' });
+    ws.emit({ type: 'stream_end', session_id: '1433', reason: 'error', tokens_used: 0 });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(onToken).not.toHaveBeenCalled();
+    expect(onTokenUsage).not.toHaveBeenCalled();
   });
 });
 

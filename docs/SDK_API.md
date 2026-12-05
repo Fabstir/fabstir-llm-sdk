@@ -1050,6 +1050,7 @@ interface PromptOptions {
   onContextWarning?: (usage: TokenUsageInfo) => void;
   contextWarningThreshold?: number;  // default 0.8
   onSessionInit?: (info: SessionInitInfo) => void;   // 1.39.39: before each chat prompt is sent (see getSessionInitInfo)
+  onHistoryCompaction?: (info: HistoryCompactionInfo) => void;   // 1.39.44: the host started summarising earlier messages
 }
 ```
 
@@ -1066,8 +1067,19 @@ interface TokenUsageInfo {
   finishReason?: 'stop' | 'length' | 'cancelled';
   historyMessagesHeld?: number;   // 1.39.39, node 8.67.6: messages the host held for the session when it built the prompt
   historyMessagesUsed?: number;   // …and how many of them the model was given (always the most recent)
+  historyMessagesSummarised?: number;   // 1.39.44, node 8.68.0: …and how many (the oldest) a host-written summary stands for
+  imageTokens?: number;           // 1.39.46, node 8.69.0: context the images in this turn's input take (NOT billed)
+  imagesCarried?: number;         // …and how many images a regenerate took over from the message it redid
 }
 ```
+
+**Images read by the host's own model (1.39.46; node 8.69.0).** On a host whose chat model reads images itself
+(no VLM sidecar), a turn whose input holds images carries `imageTokens`: the context those images take, the new
+message's and any the host still holds from earlier messages of the chat. Images are not billed: `imageTokens` is not
+in `totalTokens`, and it is not `imageGenTokens` (image generation). `imagesCarried` is how many images a regenerate
+took over (resend the same text without `images` and the host keeps the message's images). Each is present only when
+the host sent a valid count: absent on a turn without images and on older hosts, so never read absent as 0. On such a
+host `vlmTokens` is 0.
 
 **What the host holds and what the model saw (1.39.39; node 8.67.6).** `historyMessagesHeld` and
 `historyMessagesUsed` come from the host's `stream_end` (`usage.history_messages_held` / `history_messages_used`). One
@@ -1079,6 +1091,39 @@ message is one stored user turn or one stored reply, counted before the new turn
 - They are reported only as a valid pair (both non-negative integers, used ≤ held), or not at all.
 - `used < held`: the model did not see the start of the conversation. `used === held`: it saw all the host holds.
 - The REST route has no `stream_end` and reports neither.
+
+**When the host summarises a long chat (1.39.44; node 8.68.0).** A host with summarising on (see
+`getHostHistorySettings`) does not just drop the oldest messages once a chat passes seven eighths of the model's
+window: it writes a summary of them, and the model sees the summary followed by the recent messages word for word.
+This happens about once per half window of new conversation (57,000 tokens on a 131,072-token host), inside the turn
+that crosses the line. The summary is not billed. Encrypted WebSocket chat only.
+
+- `historyMessagesSummarised` (`usage.history_messages_summarised`): how many of the held messages, the oldest ones,
+  the summary in this turn's input stands for. `0`: no summary was used. `undefined`: unknown, never 0 (a host before
+  8.68.0, or a reply without the held/used pair, such as an aside). Reported only beside the held/used pair, and only when `summarised + used ≤ held`; a reply whose three
+  counts contradict each other reports none of them. Show "earlier messages were summarised" when it is above 0.
+- A summary keeps what a document was and its key points, not its text: go on sending a document again when the
+  message that carried it is not among the `historyMessagesUsed` most recent ones.
+- `onHistoryCompaction({ state: 'started', at })` is called when the host starts writing the summary, before the first
+  token (show "Summarising earlier messages", clear it on the first token: there is no "done" call). At most once per
+  prompt; a frame after the first token, for another session or in another state is ignored. A callback that throws
+  is logged and does not stop the prompt.
+- The turn that writes a summary starts later (first token after about 78 s measured on the UK host, against 24–30 s
+  for an ordinary turn of that size). When the host's frame arrives the SDK gives the first token its full allowance
+  again (180 s; 480 s with a staged LoRA), once per prompt, so such a turn is not cut off at 180 s. From node 8.68.1
+  the frame carries the host's summary time limit (`limit_secs`, 10..600); the SDK then allows that limit on top of
+  the allowance, from the frame (1.39.45). Without it (8.68.0), or with a value outside 10..600, the allowance alone.
+
+```typescript
+try {
+  await sessionManager.sendPromptStreaming(sessionId, text, (token) => { hideSummarising(); render(token); }, {
+    onHistoryCompaction: () => showSummarising(),   // "Summarising earlier messages"
+    onTokenUsage: (u) => { if ((u.historyMessagesSummarised ?? 0) > 0) showSummarisedNotice(u.historyMessagesSummarised); },
+  });
+} finally {
+  hideSummarising();   // no token comes on an error, a stop, or without streaming
+}
+```
 
 **Example:**
 ```typescript
@@ -3863,6 +3908,32 @@ async findHostsForModel(modelId: string, opts?: { inRegion?: boolean }): Promise
 is as before. The hosts' reads now run in parallel, at most 8 at a time. With `inRegion` in a region that holds no
 usable host list, it rejects with `REGION_HOST_LIST_UNAVAILABLE` before any read (1.39.38).
 
+### getHostHistorySettings (1.39.44)
+
+Two host settings about a chat's stored conversation, read from the host itself.
+
+```typescript
+async getHostHistorySettings(apiUrl: string, hostAddress?: string): Promise<HostHistorySettings>
+
+type HostSetting = 'on' | 'off' | 'unknown';
+interface HostHistorySettings {
+  sessionContextReuse: HostSetting;       // node 8.67.4: the host keeps the chat's model context between turns
+  sessionHistoryCompaction: HostSetting;  // node 8.68.0: the host summarises a long chat's oldest messages
+}
+```
+
+- One `GET <apiUrl>/v1/version` (3 s), reading `capabilities.sessionContextReuse` and
+  `capabilities.sessionHistoryCompaction`. Each is `'unknown'` when absent (an older node), not a boolean, or when the
+  read fails or is refused. `'unknown'` means "cannot tell", not "off". The feature tag `session-history-compaction`
+  only says the node knows the setting, so it is not read.
+- In a storage region the host must be listed (else `REGION_HOST_NOT_ALLOWED`, nothing contacted).
+- `sessionContextReuse: 'on'`: the host keeps the chat's model context between turns, so follow-ups start sooner.
+  `sessionHistoryCompaction: 'on'`: the host summarises (see "When the host summarises a long chat" under
+  `sendPromptStreaming`).
+- Neither setting decides whether a client may send its own hidden "summarise the older messages" prompt. The node's
+  rule: never, on any host that lists the feature `session-conversation-history` in `/v1/version` (every host today),
+  whatever these say. On such a host the summary never reaches the model.
+
 ### getImageInputSupport (1.39.36)
 
 Whether a host accepts image input. A host reads images only when it has a vision path configured; it is a property
@@ -3884,16 +3955,34 @@ Sending images (`sessionManager.sendPromptStreaming(id, prompt, onToken, { image
   (`retryable: false`). Nothing is sent and nothing is billed. The host is asked once per session, and an
   `'unknown'` host is sent to as before.
 - The host's own refusals (node 8.67.2) reject under their own codes, with `details.nodeCode` and
-  `retryable: false`. Before 1.39.36 they arrived wrapped as `WS_PROMPT_ERROR`. In each case nothing is billed and
+  `retryable: false` (except `IMAGE_INPUT_BUSY`, below). Before 1.39.36 they arrived wrapped as `WS_PROMPT_ERROR`. In each case nothing is billed and
   the session stays open.
   - `IMAGE_INPUT_UNAVAILABLE`: the host has no vision path.
   - `IMAGE_INPUT_FAILED`: an image could not be read.
   - `IMAGE_INPUT_TOO_MANY`: more than the host's per-message cap (8 unless the host sets another); split the
-    message.
+    message. From node 8.69.0 also: over 40 MB of images on one message (the host's default), the chat holds its
+    budget of images (start a new chat), or the host holds its budget for all chats. That last form can pass ("Try
+    again later" in the host's message) but has the same code and no field to tell it apart, so it stays
+    `retryable: false`: show the host's message.
+  - `IMAGE_INPUT_TOO_MANY` with `details.source: 'sdk'`, `reason: 'MESSAGE_TOO_LARGE'` (1.39.46): the SDK's own
+    refusal of a message too large for the host's socket (128 MiB once encrypted, the node's default; about 50 MB of
+    images). Nothing is sent; a host whose operator set a lower limit may still close the connection below it. Without it the host would close the connection, failing every request on it. Hosts before 8.69.0 take
+    much less (about 6 MB of images) and close the connection above that.
+  - `IMAGE_INPUT_BUSY` (1.39.46, node 8.69.0): the host is busy reading other chats' images (it waited 60 s for a
+    slot). The one image refusal with `retryable: true`: nothing was billed and nothing kept, so the same message can
+    be sent again in a moment. The SDK does not retry on its own. Read `details.retryable`, not membership of
+    `IMAGE_INPUT_CODES`, to decide. On a host that sends settled notices (1.39.22), any error frame makes the
+    SDK read the session's state on chain before the next prompt, so a retry may be refused
+    `SESSION_STATUS_UNREADABLE` if that read fails.
+- On a host whose own model reads images (node 8.69.0), images in a session with a LoRA adapter, on an unencrypted
+  session, or for another model than the host's vision model are refused `IMAGE_INPUT_UNAVAILABLE`, although
+  `getImageInputSupport` says `'supported'` (it describes the host, not the session). Images stay with their message
+  on the host while it is in the model's window, so a follow-up can ask about them without sending them again.
 - `sendPrompt` (REST) with images rejects `IMAGES_NOT_SUPPORTED`. The REST route never reads images, and before
   1.39.36 they were silently dropped.
-- `IMAGE_INPUT_CODES` and the `ImageInputSupport` type are exported. Capability flag:
-  `SDK_CAPABILITIES.imageInputSupport`.
+- `IMAGE_INPUT_CODES` and the `ImageInputSupport` type are exported. Capability flags:
+  `SDK_CAPABILITIES.imageInputSupport`; `SDK_CAPABILITIES.nativeImageInput` (1.39.46: `IMAGE_INPUT_BUSY`,
+  `imageTokens`, `imagesCarried`).
 
 ### findHostsForModels (1.39.33)
 
@@ -5913,10 +6002,45 @@ Handles document processing, text extraction, chunking, and embedding generation
 | Markdown | `.md` | Direct text extraction |
 | HTML | `.html` | Tag stripping + text |
 | PDF | `.pdf` | Client-side pdfjs extraction |
+| Word | `.docx` | Client-side mammoth extraction, loaded on the first Word file (1.39.43). `.doc` (Word 97 to 2003) is refused: "Word 97 to 2003 (.doc) files are not supported; please save as .docx" |
 | PNG | `.png` | Host OCR + Description |
 | JPEG | `.jpg`, `.jpeg` | Host OCR + Description |
 | WebP | `.webp` | Host OCR + Description |
 | GIF | `.gif` | Host OCR + Description |
+
+#### extractText / detectDocumentType (root exports, 1.39.43)
+
+For attaching a file's text to a prompt without a vector database. Both run in the page; nothing is uploaded.
+
+```typescript
+import { extractText, detectDocumentType } from '@fabstir/sdk-core';
+
+try {
+  const { text, metadata } = await extractText(file, detectDocumentType(file.name));
+  // metadata: { extractedAt, characterCount, wordCount }
+} catch (error) {
+  showError((error as Error).message); // plain sentences, written to be shown as they are
+}
+```
+
+- `detectDocumentType(fileName)` returns `'txt' | 'md' | 'html' | 'pdf' | 'docx' | 'png' | 'jpeg' | 'webp' | 'gif'`, or
+  throws `Unsupported file format: <ext>`. A `.doc` throws `Word 97 to 2003 (.doc) files are not supported; please
+  save as .docx`.
+- `extractText(file, type)` checks the size first (`File is empty`; `File size exceeds maximum (50MB): <n> bytes`) and
+  refuses a file named `.doc` with the message above, whatever `type` is passed. Image types are refused
+  (`Unsupported document type: <type>`): send images with `sendPromptStreaming(..., { images })`.
+- Word: mammoth is loaded the first time a `.docx` is read, as a separate chunk in your bundle; headings, paragraphs,
+  list items and table cells come out as plain paragraphs in reading order (list markers and formatting are dropped).
+  Errors, each one plain sentence with the library's detail on `error.cause`:
+  - `Failed to extract text from DOCX: the document contains no text`
+  - `Failed to extract text from DOCX: the file is damaged or is not a Word document`
+  - `Failed to extract text from DOCX: the document is password-protected; please remove the password and try again`
+  - `Failed to extract text from DOCX: the file could not be read`
+  - `Failed to extract text from DOCX: the Word reader could not be loaded`
+  - a Word 97 to 2003 file renamed `.docx` gets the `.doc` message.
+- Not to be confused with `DocumentManager.extractText(documentId, databaseName)`, which returns an uploaded
+  document's cached text.
+- An image-only PDF returns empty text without an error; a Word file with no text is an error.
 
 #### Constructor
 

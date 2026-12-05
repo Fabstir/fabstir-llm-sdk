@@ -36,6 +36,7 @@ import { getImageGenerationCapabilitiesFromHost } from '../utils/host-image-gene
 import type { ImageGenerationCapabilities } from '../types/image-generation.types';
 import { RegionPolicy, REGION_GATE_CODES } from '../utils/region-policy';
 import { readImageInputSupport, type ImageInputSupport } from '../utils/host-image-input';
+import { readHostHistorySettings, type HostHistorySettings } from '../utils/host-history-settings';
 import { mapWithConcurrency, DISCOVERY_CONCURRENCY } from '../utils/concurrency';
 
 import type { FindHostsOptions } from '../interfaces/IHostManager';
@@ -1296,6 +1297,17 @@ export class HostManager {
   async getImageInputSupport(apiUrl: string, hostAddress?: string): Promise<ImageInputSupport> {
     this.regionPolicy.assertHost({ address: hostAddress, endpoint: apiUrl, job: 'probe' }, this.regionTransform);
     return (await readImageInputSupport(apiUrl)).support;
+  }
+
+  /**
+   * The host's history settings (1.39.44): `sessionContextReuse` (node 8.67.4) and `sessionHistoryCompaction` (node
+   * 8.68.0, the host summarises a long chat's oldest messages), each `'on'` / `'off'`, or `'unknown'` for an older node or
+   * a failed read. One GET `<apiUrl>/v1/version` (3 s). In a storage region the host must be listed (else
+   * REGION_HOST_NOT_ALLOWED, nothing contacted).
+   */
+  async getHostHistorySettings(apiUrl: string, hostAddress?: string): Promise<HostHistorySettings> {
+    this.regionPolicy.assertHost({ address: hostAddress, endpoint: apiUrl, job: 'probe' }, this.regionTransform);
+    return readHostHistorySettings(apiUrl);
   }
 
   /** The storage region's host gate (1.39.27), installed by FabstirSDKCore for its region. */

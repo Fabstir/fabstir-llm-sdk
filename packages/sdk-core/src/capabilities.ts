@@ -179,4 +179,13 @@ export const SDK_CAPABILITIES = Object.freeze({
   promptImageIntentOptOut: true,
   /** PromptOptions.seed, sent as "seed" on every chat path; an invalid one refused before contact (1.39.42; node 8.67.11). */
   promptSeed: true,
+  /** Word (.docx) text read in the page by extractText (root export) and DocumentManager, mammoth loaded on the first
+   *  Word file; .doc refused by name with a plain message (1.39.43). */
+  docxExtraction: true,
+  /** The host summarising long chats (node 8.68.0): TokenUsageInfo.historyMessagesSummarised, PromptOptions.onHistoryCompaction
+   *  (the first-token timer re-armed once by it), HostManager.getHostHistorySettings (1.39.44). */
+  hostHistoryCompaction: true,
+  /** Hosts whose chat model reads images (node 8.69.0): IMAGE_INPUT_BUSY typed with retryable true,
+   *  TokenUsageInfo.imageTokens / imagesCarried (1.39.46). */
+  nativeImageInput: true,
 } as const);

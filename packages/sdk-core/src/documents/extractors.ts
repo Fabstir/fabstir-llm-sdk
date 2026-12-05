@@ -27,6 +27,13 @@ export async function extractText(
 ): Promise<ExtractionResult> {
   const startTime = Date.now();
 
+  // The UI calls this directly (1.39.43): the same file checks as DocumentManager, and a .doc is refused by name
+  // whatever type it is passed
+  validateFileSize(file);
+  if (file.name.split('.').pop()?.toLowerCase() === 'doc') {
+    throw new Error(DOC_NOT_SUPPORTED);
+  }
+
   let text: string;
 
   switch (type) {
@@ -34,7 +41,8 @@ export async function extractText(
       text = await extractFromPDF(file);
       break;
     case 'docx':
-      throw new Error('DOCX processing is not supported in this environment. Please use .txt, .md, or .html files.');
+      text = await extractFromDOCX(file);
+      break;
     case 'txt':
     case 'md':
       text = await extractFromPlainText(file);
@@ -58,8 +66,83 @@ export async function extractText(
   };
 }
 
-// DOCX extraction requires mammoth.js which has server-side dependencies
-// For DOCX processing, implement a separate backend endpoint or use mammoth in Node.js
+/** Shown to the user as is (the UI displays it): a Word 97-2003 file, by name or by content. */
+const DOC_NOT_SUPPORTED = 'Word 97 to 2003 (.doc) files are not supported; please save as .docx';
+
+/** Compound File Binary signature: how a Word 97-2003 (.doc) file, and a password-protected .docx, start. */
+const CFB_SIGNATURE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+
+/** One plain sentence for the user (shown as is); the library's own diagnostic is kept on `cause`. */
+function docxError(reason: string, cause?: unknown): Error {
+  const error: Error & { cause?: unknown } = new Error(`Failed to extract text from DOCX: ${reason}`);
+  if (cause !== undefined) error.cause = cause;
+  return error;
+}
+
+/**
+ * Whether a compound file has a directory entry with this name. Entries are 128 bytes, at 128-byte steps after the
+ * 512-byte header (true of 512- and 4096-byte sectors alike): a UTF-16LE name, then its byte length (with the NUL) as
+ * uint16 at +64. Matching whole entries, never body text, which Word also keeps in UTF-16LE.
+ */
+function hasDirectoryEntry(bytes: Uint8Array, name: string): boolean {
+  const nameBytes = (name.length + 1) * 2;
+  for (let at = 512; at + 128 <= bytes.length; at += 128) {
+    if (bytes[at + 64] + (bytes[at + 65] << 8) !== nameBytes) continue;
+    let same = true;
+    for (let i = 0; i < name.length && same; i++) {
+      same = bytes[at + 2 * i] === name.charCodeAt(i) && bytes[at + 2 * i + 1] === 0;
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
+const DAMAGED = 'the file is damaged or is not a Word document';
+
+/**
+ * Extract text from a Word (.docx) file with mammoth, in this process: nothing is sent anywhere (1.39.43).
+ * mammoth is imported here, on the first Word file, so it adds nothing to a page that never reads one.
+ * Its Node build reads `buffer` and its browser build reads `arrayBuffer`; the same bytes go under both.
+ * mammoth's extractRawText never opens files or URLs a document links to.
+ */
+async function extractFromDOCX(file: File): Promise<string> {
+  let arrayBuffer: ArrayBuffer;
+  try {
+    arrayBuffer = await file.arrayBuffer();
+  } catch (error) {
+    throw docxError('the file could not be read', error);
+  }
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.length >= CFB_SIGNATURE.length && CFB_SIGNATURE.every((b, i) => bytes[i] === b)) {
+    // A compound file: Office keeps a password-protected .docx in one, and every Word 97-2003 file is one
+    if (hasDirectoryEntry(bytes, 'EncryptedPackage')) {
+      throw docxError('the document is password-protected; please remove the password and try again');
+    }
+    if (hasDirectoryEntry(bytes, 'WordDocument')) throw new Error(DOC_NOT_SUPPORTED);
+    throw docxError(DAMAGED);
+  }
+  // mammoth is CommonJS: an ES module importing it gets `default` (module.exports) and no named exports in webpack,
+  // esbuild and Node alike (named exports came back undefined in a browser bundle).
+  let extractRawText: typeof import('mammoth').extractRawText;
+  try {
+    extractRawText = (await import('mammoth')).default.extractRawText;
+    if (typeof extractRawText !== 'function') throw new Error('extractRawText is missing');
+  } catch (error) {
+    throw docxError('the Word reader could not be loaded', error);
+  }
+  let raw: string;
+  try {
+    const input = { arrayBuffer, buffer: arrayBuffer } as unknown as Parameters<typeof extractRawText>[0];
+    raw = (await extractRawText(input)).value;
+  } catch (error) {
+    throw docxError(DAMAGED, error);
+  }
+  const text = sanitizeText(raw);
+  if (text.trim() === '') {
+    throw docxError('the document contains no text');
+  }
+  return text;
+}
 
 /**
  * Extract text from plain text file
@@ -213,6 +296,8 @@ export function detectDocumentType(fileName: string): DocumentType {
       return 'pdf';
     case 'docx':
       return 'docx';
+    case 'doc':
+      throw new Error(DOC_NOT_SUPPORTED);
     // Image formats (detected for rejection — use sendPromptStreaming with options.images)
     case 'png':
       return 'png';

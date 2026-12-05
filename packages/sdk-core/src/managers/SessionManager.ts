@@ -79,7 +79,7 @@ import { toServeBackError, firstResponseTimeoutMs } from '../utils/training-serv
 import { submitTrainingWs } from '../utils/training-ws';
 import type { TrainingHandle, TrainingWsOptions } from '../utils/training-ws';
 import type { TrainingJob } from '../types/training.types';
-import { readImageInputSupport, imageInputRefusal, type ImageInputSupport } from '../utils/host-image-input';
+import { readImageInputSupport, imageInputRefusal, refuseOversizeImageMessage, type ImageInputSupport } from '../utils/host-image-input';
 
 /**
  * Check if a string is a bytes32 hash (0x + 64 hex chars)
@@ -151,6 +151,11 @@ function convertModelHashToName(modelHashOrName: string): string {
 /** A count the host sent, or undefined: a missing or malformed count is unknown, never 0 (1.39.39). */
 const countOrUnknown = (value: unknown): number | undefined =>
   (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined);
+
+/** Node 8.68.1 `history_compaction.limit_secs`: the host's summary time limit, a whole number 10..600, in ms (1.39.45 C10).
+ *  Absent (8.68.0) or anything the node would not send: 0, so the re-arm is the fixed allowance, as on 8.68.0. */
+const compactionLimitMs = (value: unknown): number =>
+  (Number.isInteger(value) && (value as number) >= 10 && (value as number) <= 600 ? (value as number) * 1000 : 0);
 
 /**
  * Failures worth another result-fetch attempt: the wire, not a verdict (1.39.15). The transport codes of TrainingManager's
@@ -1964,16 +1969,18 @@ export class SessionManager implements ISessionManager {
           }
 
           this.refuseIfNoLongerActive(sessionIdStr, session);   // 1.39.21: the session may have been found settled since the gate (review round 4)
+          const firstTokenMs = firstResponseTimeoutMs(180000, this.loraSessionActive);   // re-armed once by history_compaction (1.39.44)
+          let compactionSeen = false;
           response = await new Promise<string>((resolve, reject) => {
             // Use sliding timeout window - resets on each chunk received
             // Initial timeout is longer (180s) for cold start scenarios (model loading into GPU)
             // Once streaming starts, the sliding window uses 60s between chunks
             let timeout = setTimeout(() => {
-              reject(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT'));
+              safeReject(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT'));   // safe*: an ended prompt unsubscribes (1.39.44 C9)
               // A lora session's first prompt can queue behind a 300 s stage (E.3), so the
               // allowance clears the staging budget as well as the cold start. Unchanged at
               // 180 s for every non-lora session.
-            }, firstResponseTimeoutMs(180000, this.loraSessionActive));
+            }, firstTokenMs);
 
             // Guard against double resolution (mobile browser race condition fix)
             let isResolved = false;
@@ -2044,6 +2051,14 @@ export class SessionManager implements ISessionManager {
                 }
               } else if (data.type === 'encrypted_chunk' && !this.sessionKey) {
                 console.error('[SessionManager] Received encrypted chunk without session key');
+              } else if (data.type === 'history_compaction') {
+                // Node 8.68.0 (1.39.44 C2/C3): the host summarises earlier messages before it answers. This prompt's first
+                // such frame, before its first chunk: tell the page and give the first token its allowance again, once.
+                if (data.state !== 'started' || compactionSeen || encChunkCount > 0) return;
+                compactionSeen = true;
+                clearTimeout(timeout);
+                timeout = setTimeout(() => safeReject(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT')), compactionLimitMs(data.limit_secs) + firstTokenMs);   // C10: + the host's limit (8.68.1)
+                this.notifyHistoryCompaction(options);
               } else if (data.type === 'encrypted_response') {
                 // encrypted_response carries finish_reason — DO NOT resolve here.
                 // stream_end follows with vlm_tokens. Keep waiting.
@@ -2102,7 +2117,7 @@ export class SessionManager implements ISessionManager {
               searchQueries: search.queries
             }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }).catch((err) => {
               console.error('[SessionManager] Failed to send encrypted message:', err);
-              reject(err);
+              safeReject(err);   // 1.39.44 C9: and unsubscribes
             });
           });
 
@@ -2187,9 +2202,11 @@ export class SessionManager implements ISessionManager {
               });
             }
           } else {
-            response = await sendMessagePromise;
-            // Clean up handler for plaintext
-            unsubscribe();
+            try {
+              response = await sendMessagePromise;
+            } finally {
+              unsubscribe();   // on a refused send too, or later turns reach this prompt's onToken (1.39.46 R3)
+            }
           }
         }
         
@@ -2251,16 +2268,18 @@ export class SessionManager implements ISessionManager {
 
           // Wait for encrypted response (non-streaming) - MUST accumulate chunks!
           let accumulatedResponse = '';  // Accumulate chunks even in non-streaming mode
+          const firstTokenMs = firstResponseTimeoutMs(180000, this.loraSessionActive);   // re-armed once by history_compaction (1.39.44)
+          let compactionSeen = false;
           response = await new Promise<string>((resolve, reject) => {
             // Use sliding timeout window - resets on each chunk received
             // Initial timeout is longer (180s) for cold start scenarios (model loading into GPU)
             // Once streaming starts, the sliding window uses 60s between chunks
             let timeout = setTimeout(() => {
-              reject(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT'));
+              safeReject(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT'));   // safe*: an ended prompt unsubscribes (1.39.44 C9)
               // A lora session's first prompt can queue behind a 300 s stage (E.3), so the
               // allowance clears the staging budget as well as the cold start. Unchanged at
               // 180 s for every non-lora session.
-            }, firstResponseTimeoutMs(180000, this.loraSessionActive));
+            }, firstTokenMs);
 
             // Guard against double resolution (mobile browser race condition fix)
             let isResolved = false;
@@ -2321,6 +2340,13 @@ export class SessionManager implements ISessionManager {
                   }, 3000);
                   return;
                 }
+              } else if (data.type === 'history_compaction') {
+                // 1.39.44 C2/C3, as in the streamed branch
+                if (data.state !== 'started' || compactionSeen || encNsChunkCount > 0) return;
+                compactionSeen = true;
+                clearTimeout(timeout);
+                timeout = setTimeout(() => safeReject(new SDKError('Encrypted response timeout', 'RESPONSE_TIMEOUT')), compactionLimitMs(data.limit_secs) + firstTokenMs);   // C10: + the host's limit (8.68.1)
+                this.notifyHistoryCompaction(options);
               } else if (data.type === 'encrypted_response') {
                 // encrypted_response carries finish_reason — DO NOT resolve here.
                 // stream_end follows with vlm_tokens. Keep waiting.
@@ -2390,19 +2416,21 @@ export class SessionManager implements ISessionManager {
             }
           });
 
-          response = await this.wsClient.sendMessage({
-            type: 'prompt',
-            chain_id: session.chainId,
-            jobId: session.jobId.toString(),  // Include jobId for settlement tracking
-            prompt: augmentedPrompt,  // Use RAG-augmented prompt
-            // Web search fields (v8.7.0+) - AUTOMATICALLY ENABLED based on intent
-            web_search: search.enabled,
-            max_searches: search.maxSearches,
-            search_queries: search.queries,
-            request: plaintextRequestNonStream
-          });
-
-          tokenUnsub();
+          try {
+            response = await this.wsClient.sendMessage({
+              type: 'prompt',
+              chain_id: session.chainId,
+              jobId: session.jobId.toString(),  // Include jobId for settlement tracking
+              prompt: augmentedPrompt,  // Use RAG-augmented prompt
+              // Web search fields (v8.7.0+) - AUTOMATICALLY ENABLED based on intent
+              web_search: search.enabled,
+              max_searches: search.maxSearches,
+              search_queries: search.queries,
+              request: plaintextRequestNonStream
+            });
+          } finally {
+            tokenUnsub();   // a refused send left this listener counting every later turn twice (1.39.46 R3)
+          }
         }
 
         // Add response to session
@@ -3210,6 +3238,9 @@ export class SessionManager implements ISessionManager {
       // advance that session's own replay counter. Using the legacy shared
       // fields here meant the stamp and the key could name different sessions
       // whenever another flow inited in between.
+      const plaintext = JSON.stringify(structuredPayload);
+      // Over the host's socket limit the host closes the socket, not refuses: refuse here, before the index moves (1.39.46 R1)
+      if (images && images.length > 0) refuseOversizeImageMessage(plaintext);
       const outSessionId = sessionId;
       const scoped = this.sessionCrypto.get(outSessionId);
       const encryptKey = scoped?.key ?? this.sessionKey;
@@ -3217,7 +3248,7 @@ export class SessionManager implements ISessionManager {
       console.warn(`[SDK:wire] encrypt session=${outSessionId} idx=${outIndex} fp=${this.wireFp(encryptKey)} src=${scoped ? 'scoped' : 'legacy'}`);
       const payload = this.encryptionManager.encryptMessage(
         encryptKey,
-        JSON.stringify(structuredPayload),
+        plaintext,
         outIndex
       );
 
@@ -3625,6 +3656,11 @@ export class SessionManager implements ISessionManager {
     return (BigInt(tokensUsed) * BigInt(pricePerToken)) / PRICE_PRECISION;
   }
 
+  /** The page's onHistoryCompaction (1.39.44 C2): a callback that throws must not stop the prompt. */
+  private notifyHistoryCompaction(options: PromptOptions | undefined): void {
+    try { options?.onHistoryCompaction?.({ state: 'started', at: Date.now() }); } catch (err) { console.warn('[SessionManager] onHistoryCompaction threw:', err); }
+  }
+
   /**
    * Process stream_end data: extract token usage, compute context utilization, fire callbacks.
    * Shared by all 4 stream_end handler sites (encrypted/plaintext, streaming/non-streaming).
@@ -3654,12 +3690,23 @@ export class SessionManager implements ISessionManager {
     // (the node sends both or neither); anything else is unknown, never 0 — 0 means the host held nothing (1.39.39).
     const held = countOrUnknown(usageObj?.history_messages_held);
     const used = countOrUnknown(usageObj?.history_messages_used);
-    const historyView = held !== undefined && used !== undefined && used <= held
-      ? { historyMessagesHeld: held, historyMessagesUsed: used } : {};
+    // Node 8.68.0: how many of the held messages a host-written summary stands for (1.39.44 C1). Absent = an older node:
+    // the pair as before. Present but not a count, or summarised + used > held: the three contradict each other, so none.
+    const summarisedRaw = usageObj?.history_messages_summarised;
+    const summarised = countOrUnknown(summarisedRaw);
+    const pairOk = held !== undefined && used !== undefined && used <= held;
+    const tripleOk = pairOk && (summarisedRaw === undefined || (summarised !== undefined && summarised + used! <= held!));
+    const historyView = tripleOk
+      ? { historyMessagesHeld: held, historyMessagesUsed: used, ...(summarised === undefined ? {} : { historyMessagesSummarised: summarised }) } : {};
+
+    // Node 8.69.0: images in the turn's input (never billed) and images a regenerate kept; each only as a valid count (1.39.46 V3)
+    const imageTokens = countOrUnknown(usageObj?.image_tokens);
+    const imagesCarried = countOrUnknown(usageObj?.images_carried);
+    const imageView = { ...(imageTokens === undefined ? {} : { imageTokens }), ...(imagesCarried === undefined ? {} : { imagesCarried }) };
 
     const usage: TokenUsageInfo = {
       llmTokens, vlmTokens, imageGenTokens: 0, totalTokens,
-      promptTokens, contextWindowSize, contextUtilization, finishReason, ...historyView
+      promptTokens, contextWindowSize, contextUtilization, finishReason, ...historyView, ...imageView
     };
 
     session.totalTokens += totalTokens;

@@ -71,6 +71,9 @@ export { DocumentManager } from './managers/DocumentManager';
 export { HostAdapter } from './embeddings/adapters/HostAdapter';
 export type { IVectorRAGManager } from './managers/interfaces/IVectorRAGManager';
 export type { IDocumentManager } from './documents/interfaces/IDocumentManager';
+// Text extraction the UI calls directly (1.39.43): Word (.docx) and PDF are read in the page; .doc is refused by name
+export { extractText, detectDocumentType } from './documents/extractors';
+export type { DocumentType, ExtractionResult } from './documents/types';
 export type { IEmbeddingService } from './embeddings/interfaces/IEmbeddingService';
 
 // Services
@@ -183,6 +186,7 @@ export { ContextLimitError } from './errors/context-errors';
 export { ImageGenerationError } from './errors/image-generation-errors';
 export { analyzePromptForImageIntent, type ImageIntentResult } from './utils/image-intent-analyzer';
 export { IMAGE_INPUT_CODES, type ImageInputSupport } from './utils/host-image-input';
+export type { HostSetting, HostHistorySettings } from './utils/host-history-settings';
 export { RAG_CONTEXT_START_MARKER, RAG_CONTEXT_END_MARKER } from './utils/rag-prompt';
 
 // Canonical LTX megapixel-frame token count — the exact maths generate() uses for the over-claim
@@ -279,5 +283,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.42';
+export const VERSION = '1.39.46';
 export const SDK_TYPE = 'browser';

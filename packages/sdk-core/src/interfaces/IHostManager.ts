@@ -128,6 +128,12 @@ export interface IHostManager {
   getImageInputSupport(apiUrl: string, hostAddress?: string): Promise<'supported' | 'unsupported' | 'unknown'>;
 
   /**
+   * The host's history settings (1.39.44): sessionContextReuse and sessionHistoryCompaction, each 'on' / 'off' /
+   * 'unknown' (an older node or a failed read). Region-gated like getImageInputSupport.
+   */
+  getHostHistorySettings(apiUrl: string, hostAddress?: string): Promise<import('../utils/host-history-settings').HostHistorySettings>;
+
+  /**
    * Check if host supports a specific model
    */
   hostSupportsModel(hostAddress: string, modelId: string): Promise<boolean>;
