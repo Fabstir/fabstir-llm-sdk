@@ -172,7 +172,7 @@ What the daemon does for an agent (0.9.0 / 0.9.1):
     - a conversation that no longer fits the model is `400` with code `context_length_exceeded`, and the counts in the
       message.
   - Images keep their order and their message, so a host that keeps context does not read them again.
-- **Known limitation: single-message requests on hosts without tool calling.**
+- **Single-message requests on hosts without tool calling (fixed in 0.10.1, on node 8.72.0+).**
   - On such a host the daemon sends a ChatML prompt.
   - A request that is ONE user message with no system message is taken by the node as the next turn of a chat whose
     history the host holds: the node puts that session's earlier such requests in front of it, then stores it.
@@ -180,7 +180,8 @@ What the daemon does for an agent (0.9.0 / 0.9.1):
     answered as one conversation.
   - OpenCode is not affected: it always sends a system message and its own history.
   - Hosts that do tool calling are not affected: their requests are held by the client by contract.
-  - A fix (the client marking the conversation as its own) is agreed in principle with the node developer.
+  - **Fixed in 0.10.1** on hosts with node 8.72.0 or later (marker `client-held-conversation-mark`): every old-path
+    prompt is marked as a conversation the daemon holds. Older hosts ignore the mark and still behave as above.
 - **Host refusals (0.9.5).** Some refusals mean the host ran nothing and billed nothing, and they are answered as
   client errors instead of 500, which clients would retry:
   - `TOOL_CALLING_UNAVAILABLE` answers `400 invalid_request_error`. It comes from a host whose model does not take

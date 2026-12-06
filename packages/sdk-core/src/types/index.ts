@@ -216,6 +216,13 @@ export interface PromptOptions {
   /** The sampling seed: a whole number 0..4294967294 (MAX_PROMPT_SEED; else INVALID_PARAMETER before contact). Absent: the
    *  node draws a random one. Node 8.67.11+ reads it; older nodes ignore it (1.39.42). */
   seed?: number;
+  /**
+   * The prompt is the WHOLE conversation, held by the caller (node 8.72.0, feature `client-held-conversation-mark`;
+   * 1.39.50): the host puts no stored history in front of it and stores nothing of the turn. Off by default: a chat
+   * whose history the host holds (one user turn at a time) must leave it off. Encrypted sessions only; older hosts
+   * ignore it (check the marker before relying on it).
+   */
+  clientHeldConversation?: boolean;
   /** false: never route this prompt to image generation by its text (1.39.41). Default: the text is checked, as before. */
   imageIntent?: boolean;
   /** Called once when token usage info is available (on stream_end or response completion) */

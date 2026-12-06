@@ -1862,6 +1862,10 @@ export class SessionManager implements ISessionManager {
     // An unencrypted prompt must carry max_tokens (the node drops it silently otherwise): null refused before contact (1.39.40)
     if (!session.encryption) requiredMaxTokens(options?.maxTokens);
     seedField(options?.seed);   // refused before contact: the node would ignore an invalid seed (1.39.42)
+    // Refused before contact: the host refuses a non-boolean mark with INVALID_REQUEST (1.39.50)
+    if (options?.clientHeldConversation !== undefined && typeof options.clientHeldConversation !== 'boolean') {
+      throw new SDKError('clientHeldConversation must be true or false', 'INVALID_PARAMETER', { field: 'clientHeldConversation', retryable: false });
+    }
     // Web search, decided on the user's text — never on the RAG documents (1.39.2) — and before any contact: in a storage
     // region an explicit request is refused here, not after the socket opened (1.39.27).
     const search = this.resolveSearch(session, prompt, options);
@@ -2124,7 +2128,7 @@ export class SessionManager implements ISessionManager {
               webSearch: search.enabled,
               maxSearches: search.maxSearches,
               searchQueries: search.queries
-            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }, requestId).catch((err) => {
+            }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed, clientHeldConversation: options?.clientHeldConversation }, requestId).catch((err) => {
               console.error('[SessionManager] Failed to send encrypted message:', err);
               safeReject(err);   // 1.39.44 C9: and unsubscribes
             });
@@ -2282,7 +2286,7 @@ export class SessionManager implements ISessionManager {
             webSearch: search.enabled,
             maxSearches: search.maxSearches,
             searchQueries: search.queries
-          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed }, requestId);
+          }, options?.images, options?.thinking, { temperature: options?.temperature, maxTokens: options?.maxTokens, seed: options?.seed, clientHeldConversation: options?.clientHeldConversation }, requestId);
 
           // Wait for encrypted response (non-streaming) - MUST accumulate chunks!
           let accumulatedResponse = '';  // Accumulate chunks even in non-streaming mode
@@ -3194,7 +3198,7 @@ export class SessionManager implements ISessionManager {
     },
     images?: ImageAttachment[],
     thinking?: import('../types').ThinkingMode,
-    sampling?: { temperature?: number; maxTokens?: number | null; seed?: number },
+    sampling?: { temperature?: number; maxTokens?: number | null; seed?: number; clientHeldConversation?: boolean },
     requestId: string = SessionManager.newRequestId()
   ): Promise<void> {
 
@@ -3214,6 +3218,8 @@ export class SessionManager implements ISessionManager {
         ...seedField(sampling?.seed),   // 1.39.42 (node 8.67.11)
         temperature: sampling?.temperature ?? 0.7,
         stream: true,
+        // The caller holds the whole conversation (node 8.72.0): only when true, so the payload is otherwise unchanged
+        ...(sampling?.clientHeldConversation === true ? { client_held_conversation: true } : {}),
       };
 
       // Only include thinking when set

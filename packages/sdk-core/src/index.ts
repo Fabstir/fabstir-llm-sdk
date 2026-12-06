@@ -283,5 +283,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.49';
+export const VERSION = '1.39.50';
 export const SDK_TYPE = 'browser';

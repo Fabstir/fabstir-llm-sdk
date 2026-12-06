@@ -225,6 +225,7 @@ describe('SDK_CAPABILITIES (D22)', () => {
       toolCallingRefusalTyped: true,
       toolCallingV1: true,
       stopReadsCancelledUsage: true,
+      clientHeldConversationMark: true,
     });
   });
 });

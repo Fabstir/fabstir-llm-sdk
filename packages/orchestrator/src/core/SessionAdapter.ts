@@ -57,6 +57,9 @@ export class SessionAdapter {
       // The orchestrator generates images only through generateImage: a prompt starting "Render …" or "Draw …" is a
       // prompt, never an image job, unless the caller asks (sdk-core 1.39.41; 0.9.3).
       imageIntent: false,
+      // Every prompt the daemon sends is a whole conversation it holds: the host adds no stored history and stores
+      // nothing (sdk-core 1.39.50, node 8.72.0; 0.10.1). Without it a one-message request met the session's earlier ones.
+      clientHeldConversation: true,
       ...options,
       onTokenUsage: (usage: { totalTokens: number; finishReason?: string }) => {
         tokensUsed = usage.totalTokens;

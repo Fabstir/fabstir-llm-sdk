@@ -42,7 +42,7 @@ describe('seedField', () => {
     expect(src.match(/\.\.\.seed,/g)?.length).toBe(2);       // the two REST bodies (validated up front)
     expect(src).toMatch(/seedField\(options\?\.seed\);\s+\/\/ refused before contact/);
     // sendPromptStreaming's two calls into the encrypted sender (streaming and not) hand the seed on
-    expect(src.match(/maxTokens: options\?\.maxTokens, seed: options\?\.seed \}/g)?.length).toBe(2);
+    expect(src.match(/maxTokens: options\?\.maxTokens, seed: options\?\.seed[ ,]/g)?.length).toBe(2);   // 1.39.50: the mark follows
   });
 
   test('flag', () => {

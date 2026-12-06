@@ -197,4 +197,6 @@ export const SDK_CAPABILITIES = Object.freeze({
   /** On Stop the chat paths read the host's cancelled stream_end (up to 3 s), so the stopped turn's usage is reported;
    *  getLastTokenUsage never holds the previous reply's usage for a turn that reported none (1.39.49). */
   stopReadsCancelledUsage: true,
+  /** PromptOptions.clientHeldConversation → client_held_conversation in the encrypted payload (node 8.72.0) (1.39.50). */
+  clientHeldConversationMark: true,
 } as const);

@@ -1562,8 +1562,8 @@ From 1.39.49:
   the host's cancelled `stream_end` for up to 3 s, so `onTokenUsage` and `getLastTokenUsage` report the stopped turn's
   own usage. The call resolves with the reply as it stood at Stop: chunks that arrive later are not added and not
   passed to `onToken`.
-- On node 8.71.0 a cancelled turn's `tokens_used` counts the chunks sent. The amount billed may be a few tokens more,
-  until the node change in tool-calling contract 1.1.
+- On node 8.71.0 a cancelled turn's `tokens_used` counts the chunks sent, and the amount billed may be a few tokens more.
+  From node 8.72.0 (marker `cancelled-turn-bills-sent`, tool-calling contract 1.1) the two are equal.
 - Capability flag: `SDK_CAPABILITIES.stopReadsCancelledUsage`.
 
 **Example:**
@@ -3994,6 +3994,20 @@ Sending images (`sessionManager.sendPromptStreaming(id, prompt, onToken, { image
 - `IMAGE_INPUT_CODES` and the `ImageInputSupport` type are exported. Capability flags:
   `SDK_CAPABILITIES.imageInputSupport`; `SDK_CAPABILITIES.nativeImageInput` (1.39.46: `IMAGE_INPUT_BUSY`,
   `imageTokens`, `imagesCarried`).
+
+A conversation the caller holds (1.39.50, node 8.72.0):
+- `PromptOptions.clientHeldConversation: true` says the prompt is the WHOLE conversation, held by the caller. The
+  encrypted payload then carries `client_held_conversation: true`, and the host puts no stored history in front of
+  the turn and stores nothing of it.
+- Use it when each request carries its own conversation, e.g. an agent, or independent one-message requests that
+  share a session. Without it, such a request of ONE user message (or plain text) is answered as the next turn of the
+  history the host holds for the session.
+- Off by default. A chat that sends one user turn at a time and relies on the host holding its history must leave it
+  off.
+- `sendPromptStreaming` refuses a non-boolean (`INVALID_PARAMETER`) before anything is sent. The field goes on
+  encrypted sessions only; the REST methods and the plaintext socket ignore the option, as the host does there.
+- Hosts before 8.72.0 ignore it. Their /v1/version `features` lacks `client-held-conversation-mark`.
+- Capability flag: `SDK_CAPABILITIES.clientHeldConversationMark`.
 
 Tools refused by the host (1.39.47, node 8.70.0):
 - A host whose chat model is Qwen4 (`MODEL_CHAT_TEMPLATE=qwen4`, host2 since 2026-12-05) does not run a conversation
