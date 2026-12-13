@@ -426,7 +426,7 @@ describe('HostManager.getHostHistorySettings (C4)', () => {
     ['network', 'unknown', 'unknown'],
   ])('%j -> reuse %s, compaction %s', async (body, reuse, compaction) => {
     versionAnswers(body);
-    expect(await readHostHistorySettings('https://h.invalid')).toEqual({ sessionContextReuse: reuse, sessionHistoryCompaction: compaction });
+    expect(await readHostHistorySettings('https://h.invalid')).toMatchObject({ sessionContextReuse: reuse, sessionHistoryCompaction: compaction });   // 1.39.52 A2 adds two fields
   });
 
   it('a host that does not answer within 3 s is unknown', async () => {
@@ -434,13 +434,13 @@ describe('HostManager.getHostHistorySettings (C4)', () => {
     vi.stubGlobal('fetch', vi.fn((_u: string, init: any) => new Promise((_, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('aborted'))))));
     const p = readHostHistorySettings('https://h.invalid');
     await vi.advanceTimersByTimeAsync(3000);
-    expect(await p).toEqual({ sessionContextReuse: 'unknown', sessionHistoryCompaction: 'unknown' });
+    expect(await p).toMatchObject({ sessionContextReuse: 'unknown', sessionHistoryCompaction: 'unknown' });   // 1.39.52 A2 adds two fields
   });
 
   it('HostManager: reads <apiUrl>/v1/version (a trailing slash is fine); in a region an unlisted host is refused and never contacted', async () => {
     const fetchMock = versionAnswers({ capabilities: { sessionContextReuse: true, sessionHistoryCompaction: true } });
     const hm = new HostManager(ethers.Wallet.createRandom(), '0x' + '2'.repeat(40), { isValidModelId: () => true } as any, '0x' + '3'.repeat(40));
-    expect(await hm.getHostHistorySettings('https://host2.example.invalid/', HOST)).toEqual({ sessionContextReuse: 'on', sessionHistoryCompaction: 'on' });
+    expect(await hm.getHostHistorySettings('https://host2.example.invalid/', HOST)).toMatchObject({ sessionContextReuse: 'on', sessionHistoryCompaction: 'on' });   // 1.39.52 A2 adds two fields
     expect(fetchMock).toHaveBeenCalledWith('https://host2.example.invalid/v1/version', expect.anything());
     hm.setRegionPolicy(new RegionPolicy('uk', [{ address: HOST, apiOrigin: 'https://listed.invalid' }]));
     fetchMock.mockClear();
@@ -452,5 +452,105 @@ describe('HostManager.getHostHistorySettings (C4)', () => {
 describe('capability flag (C5)', () => {
   it('SDK_CAPABILITIES.hostHistoryCompaction', () => {
     expect((SDK_CAPABILITIES as any).hostHistoryCompaction).toBe(true);
+  });
+});
+
+/**
+ * 1.39.52 A1 (node 8.78.0, docs/development/IMPLEMENTATION-RUNNING-LIST-1-39-52.md): documents and images kept through
+ * summarising. Four arrays of [message, ordinal] pairs, passed through unchanged beside the history counts.
+ */
+describe('stream_end.usage history_documents/images_kept/dropped (1.39.52 A1)', () => {
+  const COUNTS = { history_messages_held: 40, history_messages_used: 12, history_messages_summarised: 28 };   // held - used = 28
+  const FOUR = { history_documents_kept: [[0, 0], [3, 1]], history_documents_dropped: [[3, 0]], history_images_kept: [], history_images_dropped: [[27, 2]] };
+
+  it('the four arrays reach onTokenUsage and getLastTokenUsage unchanged, an empty one staying []', async () => {
+    for (const streamed of [true, false]) {
+      const { mgr } = manager({ reply: () => [chunk(), end({ ...USAGE, ...COUNTS, ...FOUR })] });
+      const onTokenUsage = vi.fn();
+      await mgr.sendPromptStreaming(A, 'hello', streamed ? () => {} : undefined, { onTokenUsage });
+      const want = { historyDocumentsKept: [[0, 0], [3, 1]], historyDocumentsDropped: [[3, 0]], historyImagesKept: [], historyImagesDropped: [[27, 2]] };
+      expect(onTokenUsage.mock.calls[0][0]).toMatchObject(want);
+      expect(mgr.getLastTokenUsage(A)).toMatchObject(want);
+    }
+  });
+
+  it('all four empty: four empty arrays (nothing before the window had an attachment)', async () => {
+    const usage = await usageOf({ ...COUNTS, history_documents_kept: [], history_documents_dropped: [], history_images_kept: [], history_images_dropped: [] });
+    expect(usage).toMatchObject({ historyDocumentsKept: [], historyDocumentsDropped: [], historyImagesKept: [], historyImagesDropped: [] });
+  });
+
+  it('a node before 8.78.0, or a turn it does not apply to: all four undefined, the counts as before', async () => {
+    const usage = await usageOf({ ...COUNTS });
+    for (const k of ['historyDocumentsKept', 'historyDocumentsDropped', 'historyImagesKept', 'historyImagesDropped']) expect(k in usage).toBe(false);
+    expect(usage).toMatchObject({ historyMessagesHeld: 40, historyMessagesUsed: 12, historyMessagesSummarised: 28 });
+  });
+
+  it.each([
+    ['one array missing', { ...FOUR, history_images_dropped: undefined }],
+    ['not an array', { ...FOUR, history_documents_kept: { 0: [0, 0] } }],
+    ['an entry not a pair', { ...FOUR, history_documents_kept: [[0, 0, 1]] }],
+    ['a fraction', { ...FOUR, history_documents_dropped: [[1.5, 0]] }],
+    ['a negative ordinal', { ...FOUR, history_images_dropped: [[1, -1]] }],
+    ['a string', { ...FOUR, history_images_kept: [['1', 0]] }],
+    ['a message at held - used (not below)', { ...FOUR, history_documents_kept: [[28, 0]] }],
+  ])('%s: all four undefined, the counts kept', async (_label, four) => {
+    const usage = await usageOf({ ...COUNTS, ...four });
+    for (const k of ['historyDocumentsKept', 'historyDocumentsDropped', 'historyImagesKept', 'historyImagesDropped']) expect(k in usage).toBe(false);
+    expect(usage.historyMessagesHeld).toBe(40);
+  });
+
+  it('the arrays need a valid history view: with the counts unknown, the arrays are too', async () => {
+    const usage = await usageOf({ history_messages_held: 5, history_messages_used: 9, ...FOUR });   // used > held: no view
+    expect('historyDocumentsKept' in usage).toBe(false);
+  });
+
+  it('message 27 with held 40, used 12 is accepted: the only bound is message < held - used', async () => {
+    const usage = await usageOf({ ...COUNTS, ...FOUR, history_documents_kept: [[27, 63]] });
+    expect(usage.historyDocumentsKept).toEqual([[27, 63]]);
+  });
+
+  it('the arrays are copies: changing what the page got does not change the next reader\'s', async () => {
+    const { mgr } = manager({ reply: () => [chunk(), end({ ...USAGE, ...COUNTS, ...FOUR })] });
+    const onTokenUsage = vi.fn();
+    await mgr.sendPromptStreaming(A, 'hello', () => {}, { onTokenUsage });
+    onTokenUsage.mock.calls[0][0].historyDocumentsKept.push([9, 9]);
+    expect(mgr.getLastTokenUsage(A).historyDocumentsKept).toEqual([[0, 0], [3, 1]]);
+  });
+});
+
+describe('getHostHistorySettings kept documents/images (1.39.52 A2)', () => {
+  it.each([
+    [{ capabilities: { sessionHistoryKeptDocuments: true, sessionHistoryKeptImages: false } }, 'on', 'off'],
+    [{ capabilities: { sessionHistoryKeptDocuments: false, sessionHistoryKeptImages: false } }, 'off', 'off'],
+    [{ capabilities: { sessionHistoryCompaction: true } }, 'unknown', 'unknown'],           // a node before 8.78.0
+    [{ capabilities: { sessionHistoryKeptDocuments: 'true', sessionHistoryKeptImages: 1 } }, 'unknown', 'unknown'],
+  ])('%j -> documents %s, images %s', async (body, docs, images) => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => body })));
+    expect(await readHostHistorySettings('https://h.invalid')).toMatchObject({ sessionHistoryKeptDocuments: docs, sessionHistoryKeptImages: images });
+  });
+  it('a failed read: every setting unknown', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed'); }));
+    expect(await readHostHistorySettings('https://h.invalid')).toEqual({ sessionContextReuse: 'unknown', sessionHistoryCompaction: 'unknown', sessionHistoryKeptDocuments: 'unknown', sessionHistoryKeptImages: 'unknown',
+      conversationSummary: 'unknown', sessionDepositLeft: 'unknown' });   // 1.39.53 adds two
+  });
+});
+
+it('1.39.52 review: what getLastTokenUsage returns is a copy too (a page changing it changes nothing stored)', async () => {
+  const { mgr } = manager({ reply: () => [chunk(), end({ ...USAGE, history_messages_held: 40, history_messages_used: 12, history_documents_kept: [[0, 0]], history_documents_dropped: [], history_images_kept: [], history_images_dropped: [] })] });
+  await mgr.sendPromptStreaming(A, 'hello', () => {});
+  mgr.getLastTokenUsage(A).historyDocumentsKept.push([9, 9]);
+  expect(mgr.getLastTokenUsage(A).historyDocumentsKept).toEqual([[0, 0]]);
+});
+
+describe('getHostHistorySettings conversationSummary (CS1 S4) and sessionDepositLeft (CL1 L3)', () => {
+  it.each([
+    [{ capabilities: { conversationSummary: true, sessionDepositLeft: true } }, 'on', 'on'],
+    [{ capabilities: { conversationSummary: false, sessionDepositLeft: false } }, 'off', 'off'],
+    [{ capabilities: { sessionHistoryCompaction: true } }, 'unknown', 'unknown'],
+    // the static feature name every 8.80.0 node lists, even one that sends no figure, is never the capability
+    [{ features: ['host-credits-left-and-dead-chat-end', 'conversation-summary-v1'], capabilities: {} }, 'unknown', 'unknown'],
+  ])('%j -> summary %s, deposit left %s', async (body, summary, left) => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => body })));
+    expect(await readHostHistorySettings('https://h.invalid')).toMatchObject({ conversationSummary: summary, sessionDepositLeft: left });
   });
 });

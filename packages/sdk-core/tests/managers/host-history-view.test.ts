@@ -353,3 +353,55 @@ describe('public surface (V6)', () => {
     expect(typeof (SessionManager.prototype as any).getSessionInitInfo).toBe('function');
   });
 });
+
+/**
+ * 1.39.53 CL1 (node 8.80.0, docs/development/IMPLEMENTATION-CONVERSATION-SUMMARY-CS1.md L1/L2) and CS1 S3: the host's
+ * tokens-left figure, at the TOP of stream_end and in the encrypted session_init_ack; and the host's completion_tokens.
+ */
+describe('CL1 depositTokensLeft, and CS1 S3 completionTokens', () => {
+  it.each([
+    ['a figure', 199750, 199750],
+    ['0 stays 0 (the next prompt is refused)', 0, 0],
+    ['the largest exact whole number', 9007199254740991, 9007199254740991],
+  ])('stream_end: %s', async (_l, wire, want) => {
+    const { mgr } = manager({ reply: () => [chunk(), end(USAGE, { deposit_tokens_left: wire })] });
+    const onTokenUsage = vi.fn();
+    await mgr.sendPromptStreaming(A, 'hello', () => {}, { onTokenUsage });
+    expect(onTokenUsage.mock.calls[0][0].depositTokensLeft).toBe(want);
+    expect(mgr.getLastTokenUsage(A).depositTokensLeft).toBe(want);
+  });
+
+  it.each([
+    ['absent', undefined], ['a string', '5'], ['a negative', -1], ['a fraction', 1.5], ['null', null], ['beyond exact', 2 ** 60],
+  ])('stream_end: %s → undefined, never 0', async (_l, wire) => {
+    const { mgr } = manager({ reply: () => [chunk(), end(USAGE, wire === undefined ? {} : { deposit_tokens_left: wire })] });
+    const onTokenUsage = vi.fn();
+    await mgr.sendPromptStreaming(A, 'hello', () => {}, { onTokenUsage });
+    expect('depositTokensLeft' in onTokenUsage.mock.calls[0][0]).toBe(false);
+  });
+
+  it('read from the top of stream_end only: inside usage it is not the figure', async () => {
+    const { mgr } = manager({ reply: () => [chunk(), end({ ...USAGE, deposit_tokens_left: 5 })] });
+    const onTokenUsage = vi.fn();
+    await mgr.sendPromptStreaming(A, 'hello', () => {}, { onTokenUsage });
+    expect('depositTokensLeft' in onTokenUsage.mock.calls[0][0]).toBe(false);
+  });
+
+  it('session_init_ack: the figure reaches onSessionInit and getSessionInitInfo; 0 stays 0; absent or invalid is undefined', async () => {
+    for (const [wire, want] of [[150000, 150000], [0, 0], [undefined, undefined], ['7', undefined]] as const) {
+      const { mgr } = manager({ ack: { history_messages_held: 2, ...(wire === undefined ? {} : { deposit_tokens_left: wire }) } });
+      const onSessionInit = vi.fn();
+      await mgr.sendPromptStreaming(A, 'hello', () => {}, { onSessionInit });
+      if (want === undefined) expect('depositTokensLeft' in onSessionInit.mock.calls[0][0]).toBe(false);
+      else expect(onSessionInit.mock.calls[0][0].depositTokensLeft).toBe(want);
+      expect(mgr.getSessionInitInfo(A).depositTokensLeft).toBe(want);
+    }
+  });
+
+  it('S3: the host\'s completion_tokens is passed up as completionTokens', async () => {
+    const { mgr } = manager({ reply: () => [chunk(), end({ ...USAGE, completion_tokens: 30 })] });
+    const onTokenUsage = vi.fn();
+    await mgr.sendPromptStreaming(A, 'hello', () => {}, { onTokenUsage });
+    expect(onTokenUsage.mock.calls[0][0]).toMatchObject({ completionTokens: 30, promptTokens: 120 });
+  });
+});

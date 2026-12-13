@@ -44,6 +44,9 @@ export interface HostMetadata {
   costPerToken: number;        // Cost per token in wei
   stakeAmount?: string;        // Stake amount in wei
   publicKey?: string;          // Compressed secp256k1 public key (33 bytes hex, 66 chars)
+  /** The host's own access rule, as read (1.39.51): absent or { mode: 'public' } is public; { mode: 'private', accounts } admits those
+   *  accounts; any other shape admits nobody. The payment service enforces it (403 HOST_PRIVATE). */
+  access?: unknown;
   ltx?: {                      // Published LTX allow-list bundle (read by getLtxBundleMetadata)
     allowListVersion: number;
     bundleHash: string;        // "0x" + keccak of the canonical bundle

@@ -10,6 +10,9 @@ export interface AuthGate {
   check: () => Promise<{ authorized: boolean; allowanceRemaining: bigint }>;
   /** UI URL the user opens to authorize the delegate / set an allowance. */
   authorizeUrl?: string;
+  /** A live session can serve a request for this model (the request's `model` field), so no new allowance is needed
+   *  (0.10.3 G1: the allowance is spent when a session opens, not per request). */
+  hasOpenSession?: (model: string | undefined) => boolean;
 }
 
 /** Express middleware that blocks gated routes until authorized with allowance. */
@@ -27,7 +30,8 @@ export function makeAuthGate(gate: AuthGate) {
       res.status(503).json({ error: { ...body, message: `Authorization check failed: ${body.message}` } });
       return;
     }
-    if (!authorized || allowanceRemaining <= 0n) {
+    const servedByOpenSession = authorized && allowanceRemaining <= 0n && gate.hasOpenSession?.(_req?.body?.model) === true;
+    if (!authorized || (allowanceRemaining <= 0n && !servedByOpenSession)) {
       res.status(402).json({
         error: {
           message: 'Delegate not authorized or allowance exhausted. Authorize the delegate and set a USDC allowance to proceed.',

@@ -226,6 +226,15 @@ describe('SDK_CAPABILITIES (D22)', () => {
       toolCallingV1: true,
       stopReadsCancelledUsage: true,
       clientHeldConversationMark: true,
+      depositGuard: true,
+      sessionSettledEvent: true,
+      privateHostDiscovery: true,
+      webSearchInRegion: true,
+      historyKeptAttachments: true,
+      hostAccessRefusals: true,
+      refusedSessionTimeout: true,
+      conversationSummary: true,
+      depositTokensLeft: true,
     });
   });
 });

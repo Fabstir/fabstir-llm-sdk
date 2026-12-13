@@ -6,7 +6,7 @@
  * Browser-compatible session management
  */
 
-import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, CheckpointQueryOptions, PromptOptions, TokenUsageInfo, ContextInfo, SessionInitInfo } from '../types';
+import { SessionConfig, SessionJob, CheckpointProof, RecoveredConversation, CheckpointQueryOptions, PromptOptions, TokenUsageInfo, ContextInfo, SessionInitInfo, SessionSettledEvent, RefusedSessionRefund } from '../types';
 import type { SearchApiResponse } from '../types/web-search.types';
 import type { BlockchainRecoveredConversation } from '../utils/checkpoint-blockchain';
 import type { ImageGenerationOptions, ImageGenerationResult } from '../types/image-generation.types';
@@ -53,6 +53,15 @@ export interface ISessionManager {
     handlers?: ToolCallingHandlers,
     options?: ToolCallingOptions
   ): Promise<ToolCallingTurn>;
+
+  /** Called once per session, the first time the SDK learns it is settled (1.39.51). Returns an unsubscribe function. */
+  onSessionSettled(listener: (event: SessionSettledEvent) => void): () => void;
+
+  /** The refund of a session its host refused by its access rule (1.39.52 H2); undefined if never refused that way. */
+  getRefusedSessionRefund(sessionId: bigint | string): Promise<RefusedSessionRefund> | undefined;
+
+  /** Whether the session's host writes a summary on request (node 8.79.0; 1.39.53 CS1). */
+  getConversationSummarySupport(sessionId: bigint): Promise<'supported' | 'unsupported' | 'unknown'>;
 
   /** Whether the session's host does tool calling (read once per session; 'unknown' means no). */
   getToolCallingSupport(sessionId: bigint): Promise<ToolCallingSupport>;

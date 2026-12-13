@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { OpenAIServer } from '../../src/openai/OpenAIServer';
 import { DelegateControlPlane } from '../../src/delegate/control-plane';
-import { DAEMON_ROUTES, CONTROL_PLANE_PATTERN, openShellProfile } from '../../src/openshell/profile';
+import { DAEMON_ROUTES, CONTROL_PLANE_PATTERN, openShellProfile, openShellProfileFromArgs } from '../../src/openshell/profile';
 
 const TESTED = readFileSync(join(__dirname, 'fabstir-openai.tested.yaml'), 'utf8');
 
@@ -110,5 +110,15 @@ describe('R6 — fabstir-orchestrator openshell-profile', () => {
       err.mockRestore();
       exit.mockRestore();
     }
+  });
+});
+
+describe('0.10.4 CS1: POST /v1/conversation/summary in a sandbox', () => {
+  it('off by default (the tested profile is unchanged), on with summary: true and --summary', () => {
+    expect(openShellProfile({ port: 13457 })).not.toContain('/v1/conversation/summary');
+    const rule = '      - allow:\n          method: POST\n          path: /v1/conversation/summary\n';
+    expect(openShellProfile({ port: 13457, summary: true })).toContain(rule);
+    expect(openShellProfile({ port: 13457, images: true })).not.toContain('/v1/conversation/summary');   // images does not imply it
+    expect(openShellProfileFromArgs(['--summary'], {})).toContain(rule);
   });
 });

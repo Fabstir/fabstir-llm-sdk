@@ -66,8 +66,10 @@ const refuse = (ws: any, id: unknown, code = CODE, gapMs = 0) => {
 /** A served encrypted prompt: one chunk (the fake decrypts every chunk to "plain") then, in a later turn as on the
  *  wire, stream_end naming its id. */
 const answer = (ws: any, id: unknown, delayMs = 0) => {
-  setTimeout(() => ws.emit({ type: 'encrypted_chunk', session_id: '1433', payload: { ciphertextHex: 'c', nonceHex: 'n', aadHex: 'a' } }), delayMs);
-  setTimeout(() => ws.emit({ type: 'stream_end', tokens_used: 3, id }), delayMs + 1);
+  setTimeout(() => {
+    ws.emit({ type: 'encrypted_chunk', session_id: '1433', payload: { ciphertextHex: 'c', nonceHex: 'n', aadHex: 'a' } });
+    setTimeout(() => ws.emit({ type: 'stream_end', tokens_used: 3, id }), 1);   // after the chunk, always
+  }, delayMs);
 };
 /** The request id the SDK passed to sendEncryptedMessage (its 7th argument, 1.39.47 R1). */
 const idOf = (args: any[]) => args[6];

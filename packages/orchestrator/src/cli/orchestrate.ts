@@ -15,8 +15,9 @@ import { DelegateControlPlane } from '../delegate/control-plane';
 import { loadOrCreateDelegateKey, defaultDelegateKeyPath } from '../delegate/delegate-key';
 import { buildSmartDelegate } from '../delegate/smart-account';
 import { openShellProfileFromArgs } from '../openshell/profile';
-import { openCodeConfigFromArgs } from '../opencode/config';
+import { openCodeConfigFromArgs, prepareHostSummaryLog } from '../opencode/config';
 import { parseToolFormat, ToolFormatSetting } from '../openai/converter';
+import { resolveModel } from '../openai/model-alias';
 
 /** CDP base-sepolia 4337 endpoint (the one chat uses) — the zero-config bundler/paymaster default. */
 export const CDP_BASE_SEPOLIA_RPC = 'https://api.developer.coinbase.com/rpc/v1/base-sepolia';
@@ -107,7 +108,12 @@ export async function buildDelegateContext(opts: {
  */
 const PRINT_COMMANDS: Record<string, (args: readonly string[], env: NodeJS.ProcessEnv) => string> = {
   'openshell-profile': openShellProfileFromArgs,
-  'opencode-config': (args, env) => openCodeConfigFromArgs(args, env, (note) => console.error(note)), // notes → stderr
+  'opencode-config': (args, env) => {
+    const text = openCodeConfigFromArgs(args, env, (note) => console.error(note)); // notes → stderr
+    // The plugin's log folder, when the config declares the plugin (0.10.4 CS1, review round 1)
+    if (text.includes('"plugins"')) prepareHostSummaryLog(env.HOME || undefined, (note) => console.error(note));
+    return text;
+  },
 };
 
 export async function runCLI(argv: string[]): Promise<void> {
@@ -260,13 +266,18 @@ export async function runCLI(argv: string[]): Promise<void> {
       budget: { maxDepositPerSubTask: sessionDeposit, maxTotalDeposit: process.env.FABSTIR_MAX_TOTAL_DEPOSIT ?? '0.01', maxSubTasks: 1000 },
       proofGracePeriodMs, paymentToken, host,
     });
-    const modelRouter = new ModelRouter(sdk, { fast: fastModel, deep: deepModel });
+    const modelRouter = new ModelRouter(sdk, { fast: fastModel, deep: deepModel }, { host });   // a pinned host is checked itself (0.10.3 P3)
     await modelRouter.initialize();
 
     const gate: AuthGate = {
       check: async () => {
         const s = await (sdk.getPaymentManager() as any).getDelegateAuthorization({ payer, delegate: delegate!.address });
         return { authorized: !!s.authorized, allowanceRemaining: s.remaining ?? 0n };
+      },
+      // A request a live session of its model can serve needs no new allowance (0.10.3 G1)
+      hasOpenSession: (requested) => {
+        const model = resolveModel(requested || fallbackModel, { deep: deepModel, fast: fastModel });   // as the routes resolve it
+        return model !== undefined && pool.hasSessionFor(model);
       },
       authorizeUrl: process.env.FABSTIR_AUTHORIZE_URL,
     };

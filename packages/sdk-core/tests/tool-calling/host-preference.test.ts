@@ -105,3 +105,52 @@ describe('S7: preferHostCapability toolCalling', () => {
     expect(readToolCallingSupport).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('1.39.51 review: AUTO selection follows the host\'s access rule, as discovery does', () => {
+  const ME = '0x' + 'abcdef0123'.repeat(4);
+  const withAccess = (address: string, url: string, access?: unknown) => ({ ...host(address, url), metadata: access === undefined ? {} : { access } });
+
+  it('a cheaper host private to others is passed over for one that admits the account', async () => {
+    const r = rig([withAccess(CHEAP, 'https://cheap.example', { mode: 'private', accounts: ['0x' + '9'.repeat(40)] }), withAccess(TOOLS, 'https://tools.example')], {});
+    r.sm.setAccessAccount(() => ME);
+    await r.sm.initialize();
+    const { sessionId } = await start(r.sm);
+    expect(providerOf(r.sm, sessionId)).toBe(TOOLS);
+  });
+
+  it('a private host that lists the account (any case) can be chosen', async () => {
+    const r = rig([withAccess(CHEAP, 'https://cheap.example', { mode: 'private', accounts: [ME.toUpperCase().replace('0X', '0x')] })], {});
+    r.sm.setAccessAccount(() => ME);
+    await r.sm.initialize();
+    const { sessionId } = await start(r.sm);
+    expect(providerOf(r.sm, sessionId)).toBe(CHEAP);
+  });
+
+  it('only hosts private to others: NO_HOSTS_AVAILABLE before any funding', async () => {
+    const r = rig([withAccess(CHEAP, 'https://cheap.example', { mode: 'private', accounts: [] })], {});
+    r.sm.setAccessAccount(() => ME);
+    await r.sm.initialize();
+    await expect(start(r.sm)).rejects.toMatchObject({ code: 'NO_HOSTS_AVAILABLE' });
+    expect(r.paymentManager.createSessionJob).not.toHaveBeenCalled();
+  });
+
+  it('an explicit host is the caller\'s choice: not filtered (the payment service decides)', async () => {
+    const r = rig([withAccess(CHEAP, 'https://cheap.example', { mode: 'private', accounts: [] })], {});
+    r.sm.setAccessAccount(() => ME);
+    await r.sm.initialize();
+    const { sessionId } = await start(r.sm, { host: CHEAP });
+    expect(providerOf(r.sm, sessionId)).toBe(CHEAP);
+  });
+});
+
+describe('1.39.51 review round 2', () => {
+  const ME = '0x' + 'abcdef0123'.repeat(4);
+  it('when only hosts private to others are left, NO_HOSTS_AVAILABLE names them as not open to this account', async () => {
+    const r = rig([{ ...host(CHEAP, 'https://cheap.example'), metadata: { access: { mode: 'private', accounts: [] } } }], {});
+    r.sm.setAccessAccount(() => ME);
+    await r.sm.initialize();
+    const err: any = await start(r.sm).catch((e: any) => e);
+    expect(err).toMatchObject({ code: 'NO_HOSTS_AVAILABLE', details: expect.objectContaining({ notAdmitted: [CHEAP] }) });
+    expect(err.message).toMatch(/not open to this account/);
+  });
+});

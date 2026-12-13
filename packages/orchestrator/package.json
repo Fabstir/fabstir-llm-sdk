@@ -1,6 +1,6 @@
 {
   "name": "@fabstir/orchestrator",
-  "version": "0.10.1",
+  "version": "0.10.4",
   "description": "Multi-agent orchestration for Fabstir P2P LLM marketplace",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -42,6 +42,8 @@
   "license": "BUSL-1.1",
   "files": [
     "dist",
+    "opencode-kit/opencode-plugin/index.mjs",
+    "opencode-kit/opencode-plugin/package.json",
     "README.md",
     "LICENSE",
     "NOTICE"

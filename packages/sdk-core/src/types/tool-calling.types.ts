@@ -41,6 +41,14 @@ export interface ToolCallingRequest {
   toolChoice?: 'auto' | 'none';
   parallelToolCalls?: boolean;
   images?: ToolCallingImage[];
+  /**
+   * Ask the host to SUMMARISE the conversation instead of answering it (contract v1.2 section 3a, node 8.79.0; 1.39.53
+   * CS1). The payload then carries exactly `history_compaction: {summary: true}` and the messages; the conversation may
+   * end with any role. No tools and no images (refused here); maxTokens, temperature, seed and thinking are not sent (the
+   * host uses its own settings). Refused here, nothing sent, unless the host says capabilities.conversationSummary.
+   * The summary is `message.content` of the turn; it is billed as the reply it is.
+   */
+  summary?: true;
 }
 
 /** One streamed change (contract 4.1): for display only; act on calls from the final message. */

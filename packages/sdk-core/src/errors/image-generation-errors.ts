@@ -10,6 +10,7 @@ import type { ImageGenerationErrorCode } from '../types/image-generation.types';
 const RETRYABLE_CODES: ImageGenerationErrorCode[] = [
   'RATE_LIMIT_EXCEEDED',
   'IMAGE_GENERATION_FAILED',
+  'DEPOSIT_CHECK_FAILED',   // the host reads the deposit again next time (node 8.75.0; 1.39.51)
 ];
 
 /**

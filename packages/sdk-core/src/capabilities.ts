@@ -199,4 +199,30 @@ export const SDK_CAPABILITIES = Object.freeze({
   stopReadsCancelledUsage: true,
   /** PromptOptions.clientHeldConversation → client_held_conversation in the encrypted payload (node 8.72.0) (1.39.50). */
   clientHeldConversationMark: true,
+  /** The host's deposit guard (node 8.75.0): DEPOSIT_EXHAUSTED / DEPOSIT_CHECK_FAILED / DEPOSIT_BELOW_MINIMUM typed on
+   *  every chat path; TokenUsageInfo.depositExhausted (1.39.51). */
+  depositGuard: true,
+  /** sessionManager.onSessionSettled: once per session, the moment the SDK learns it is settled (1.39.51). */
+  sessionSettledEvent: true,
+  /** Discovery (inRegion: findHostsForModel(s), getAvailableModelsWithHosts) leaves out a host whose own access rule
+   *  (registry metadata `access`) does not admit the signed-in account (1.39.51). */
+  privateHostDiscovery: true,
+  /** In a regional session an explicit web search goes to a host reporting capabilities.webSearchInRegion (node
+   *  8.73.0); refused elsewhere as before (1.39.51). */
+  webSearchInRegion: true,
+  /** TokenUsageInfo.historyDocumentsKept / Dropped and historyImagesKept / Dropped (node 8.78.0), and
+   *  HostHistorySettings.sessionHistoryKeptDocuments / sessionHistoryKeptImages (1.39.52). */
+  historyKeptAttachments: true,
+  /** HOST_PRIVATE / SESSION_WRONG_HOST typed on every path; a refused session is ended and, when this SDK's signer funded
+   *  it and minTokensFee is 0, completed so its deposit returns (getRefusedSessionRefund); the access rule compares the
+   *  session's depositor (the payer under a delegate) (1.39.52). */
+  hostAccessRefusals: true,
+  /** A refused session our payer funded through a delegate is timed out once the contract allows, so its deposit comes
+   *  back (getRefusedSessionRefund 'timed-out'); card sessions are never touched (1.39.53). */
+  refusedSessionTimeout: true,
+  /** sendMessagesStreaming(..., { messages, summary: true }): the host writes the summary (node 8.79.0), refused here unless
+   *  the host says capabilities.conversationSummary; TokenUsageInfo.completionTokens; HostHistorySettings.conversationSummary (1.39.53). */
+  conversationSummary: true,
+  /** TokenUsageInfo / SessionInitInfo.depositTokensLeft and HostHistorySettings.sessionDepositLeft (node 8.80.0; 1.39.53). */
+  depositTokensLeft: true,
 } as const);

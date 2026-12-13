@@ -47,8 +47,7 @@ const end = (id: unknown, tokens: number, reason = 'complete') => ({ type: 'stre
 /** One earlier turn that reported 40 tokens, so a stale figure would show. */
 async function earlierTurn(mgr: any, ws: any) {
   vi.spyOn(mgr, 'sendEncryptedMessage').mockImplementationOnce(async (...a: any[]) => {
-    setTimeout(() => ws.emit(chunk(a[6])), 0);
-    setTimeout(() => ws.emit(end(a[6], 40)), 2);
+    setTimeout(() => { ws.emit(chunk(a[6])); setTimeout(() => ws.emit(end(a[6], 40)), 1); }, 0);   // the end after the chunk, always
   });
   await mgr.sendPromptStreaming(A, 'first', () => {});
   expect(mgr.getLastTokenUsage(A).llmTokens).toBe(40);
@@ -103,8 +102,7 @@ describe('K1 encrypted chat: Stop reads the cancelled turn\'s usage', () => {
     const { mgr, ws } = manager();
     const ac = new AbortController();
     vi.spyOn(mgr, 'sendEncryptedMessage').mockImplementationOnce(async (...a: any[]) => {
-      setTimeout(() => ws.emit(chunk(a[6])), 0);
-      setTimeout(() => ws.emit(end(a[6], 7)), 2);
+      setTimeout(() => { ws.emit(chunk(a[6])); setTimeout(() => ws.emit(end(a[6], 7)), 1); }, 0);
     });
     await mgr.sendPromptStreaming(A, 'x', () => {}, { signal: ac.signal });
     ac.abort();

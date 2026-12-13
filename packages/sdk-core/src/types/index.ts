@@ -202,6 +202,26 @@ export interface ImageAttachment {
 /** Controls model reasoning mode per-request (host v8.17.0+). Omit for default behavior. */
 export type ThinkingMode = 'enabled' | 'disabled' | 'low' | 'medium' | 'high';
 
+/**
+ * A session settled (1.39.51, `sessionManager.onSessionSettled`): it takes no more work; open a new one (Continue Chat).
+ * `reason` is the node's (`expired`, `last_connection_closed`, `settled_on_chain`, …), `refused` (its SESSION_SETTLED
+ * refusal), or `chain` (the SDK's own read).
+ */
+export interface SessionSettledEvent {
+  sessionId: bigint;
+  jobId: bigint;
+  reason: string;
+}
+
+/** The refund of a session its host refused by its access rule (1.39.52 H2): see SessionManager.getRefusedSessionRefund. */
+export type RefusedSessionRefund =
+  | { outcome: 'completed'; txHash: string }
+  | { outcome: 'timed-out'; txHash: string }
+  | { outcome: 'already-ended'; status: number }
+  | { outcome: 'not-depositor'; depositor: string }
+  | { outcome: 'early-fee'; minTokensFee: bigint }
+  | { outcome: 'failed'; error: Error };
+
 export interface PromptOptions {
   images?: ImageAttachment[];
   /** Controls model thinking/reasoning mode per-request. Omit for default. */
@@ -297,12 +317,39 @@ export interface TokenUsageInfo {
    *  usage.history_messages_summarised; 1.39.44): always the oldest ones. 0 = no summary was used. summarised + used <=
    *  held. `undefined` = unknown (a node before 8.68.0, or no held/used pair): never treat it as 0. */
   historyMessagesSummarised?: number;
+  /** The host's own count of this reply's tokens (stream_end usage.completion_tokens; 1.39.53 CS1 S3). */
+  completionTokens?: number;
+  /**
+   * Tokens the host will still serve on the session's deposit after this reply, by its own count (node 8.80.0
+   * stream_end deposit_tokens_left; 1.39.53 CL1), on a complete, deposit-cut or stopped reply. 0 = the next prompt is
+   * refused DEPOSIT_EXHAUSTED. `undefined` = no figure this time: keep the last one. Passed through untouched: before the
+   * session's first claim it can fall by up to 900 more than the reply used, once; after a stop it can be one token low.
+   */
+  depositTokensLeft?: number;
+  /**
+   * Node 8.78.0 (1.39.52 A1): the attachments of the messages BEFORE the window (the summarised part), each as
+   * `[message, ordinal]`. `message` is the index of a stored message (0 = the first the host holds); `ordinal` counts
+   * that message's `=== FILE: … ===` blocks in text order (or its images in the order they were sent), from 0.
+   * `…Kept`: in full in the model's input this turn; `…Dropped`: not. An empty array is meaningful (none of that kind).
+   * All four are present together or all undefined (an older node, or a turn the feature does not apply to: then a
+   * document before the window is not in view). Passed through unchanged; the only check is message < held − used.
+   */
+  historyDocumentsKept?: Array<[number, number]>;
+  historyDocumentsDropped?: Array<[number, number]>;
+  historyImagesKept?: Array<[number, number]>;
+  historyImagesDropped?: Array<[number, number]>;
   /** Context the images in this turn's input take (node 8.69.0 usage.image_tokens; 1.39.46): the new message's images and
    *  those the host still holds from earlier messages. NOT billed and not in totalTokens; not imageGenTokens. Absent on a
    *  turn without images, an older node, or an invalid count: never treat absent as 0. */
   imageTokens?: number;
   /** Images a regenerate took over from the message it redid (node 8.69.0 usage.images_carried). Same presence rule. */
   imagesCarried?: number;
+  /**
+   * The reply was cut because the session's deposit is used up (node 8.75.0; finishReason is then 'length'). Absent
+   * otherwise, so a reply cut by max_tokens has no such flag. The next prompt on the session is refused
+   * DEPOSIT_EXHAUSTED: open a new session (1.39.51).
+   */
+  depositExhausted?: boolean;
 }
 
 /** What the host said when a session was initialised on a connection (session_init_ack; 1.39.39). */
@@ -310,6 +357,10 @@ export interface SessionInitInfo {
   /** Messages the host holds for the session at that moment (node 8.67.6). 0 = nothing: a new session, or the host
    *  restarted. `undefined` = unknown (an older node): never treat it as 0. */
   historyMessagesHeld?: number;
+  /** Tokens the host will still serve on the session's deposit, by its own count (node 8.80.0 deposit_tokens_left;
+   *  1.39.53 CL1): present when the host already holds a count. 0 = the next prompt is refused DEPOSIT_EXHAUSTED.
+   *  `undefined` = no figure (a new session, a host restart, an older node): keep your own. */
+  depositTokensLeft?: number;
   /** When the ack arrived (ms since the epoch). */
   at: number;
 }

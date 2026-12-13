@@ -72,8 +72,19 @@ export function failureMessage(d: FailureDescription): string {
  * session goes back to the pool. TOOL_CALLING_UNAVAILABLE: a host that does not take tools (node 8.70.0, qwen4).
  * IMAGE_INPUT_BUSY is worth sending again in a moment. Read only from the error's own code, as sdk-core types them.
  */
-const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: string }> = new Map([
+const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: string; retire?: boolean }> = new Map([
+  // 0.10.2 O1 (node 8.75.0 deposit guard): a used-up deposit takes no more turns, so the session goes and the client's
+  // retry (503) gets a new one; a deposit the host could not read is read again next turn, on the same session.
+  ['DEPOSIT_EXHAUSTED', { status: 503, type: 'server_error', retire: true }],
+  ['DEPOSIT_CHECK_FAILED', { status: 503, type: 'server_error' }],
+  // 0.10.3 H1 (node 8.76.0 access rule): the host will refuse every turn on this session, so it goes (sdk-core ends it
+  // and returns its deposit), and 403 tells the client not to retry
+  ['HOST_PRIVATE', { status: 403, type: 'permission_error', retire: true }],
+  ['SESSION_WRONG_HOST', { status: 403, type: 'permission_error', retire: true }],
   ['TOOL_CALLING_UNAVAILABLE', { status: 400, type: 'invalid_request_error' }],
+  // 0.10.3 G1: not the host's, the pool's own: a new session the payer's remaining allowance cannot fund (no session
+  // exists yet, so there is nothing to keep or retire). As the gate answers it.
+  ['CAP_EXCEEDED_ALLOWANCE', { status: 402, type: 'authorization_required' }],
   // 0.10.0 O6 (contract v1 section 5): a messages request the host will not take as sent
   ['TOOL_CALLING_INVALID_REQUEST', { status: 400, type: 'invalid_request_error' }],
   // 0.10.0 O6: the conversation no longer fits the model's window, refused before anything is generated. OpenAI's own code,
@@ -86,7 +97,7 @@ const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: 
 ]);
 
 /** The answer for a host refusal (`hostRefusal(err) !== undefined` also means: keep the session), else undefined. */
-export function hostRefusal(err: any): { status: number; type: string; code?: string } | undefined {
+export function hostRefusal(err: any): { status: number; type: string; code?: string; retire?: boolean } | undefined {
   // A request found unfit before anything was sent (0.10.0: e.g. an assistant message last on the tool-calling path)
   if (err instanceof RequestError) return { status: 400, type: 'invalid_request_error' };
   try { return typeof err?.code === 'string' ? HOST_REFUSALS.get(err.code) : undefined; } catch { return undefined; }

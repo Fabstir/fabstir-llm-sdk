@@ -53,7 +53,9 @@ export {
   MIN_PRICE_PER_TOKEN,
   MAX_PRICE_PER_TOKEN,
   DEFAULT_PRICE_PER_TOKEN,
-  DEFAULT_PRICE_PER_TOKEN_NUMBER
+  DEFAULT_PRICE_PER_TOKEN_NUMBER,
+  // A host's own access rule (1.39.51): whether it admits an account
+  hostAdmits
 } from './managers/HostManager';
 export { TreasuryManager } from './managers/TreasuryManager';
 
@@ -283,5 +285,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.50';
+export const VERSION = '1.39.53';
 export const SDK_TYPE = 'browser';

@@ -3995,6 +3995,147 @@ Sending images (`sessionManager.sendPromptStreaming(id, prompt, onToken, { image
   `SDK_CAPABILITIES.imageInputSupport`; `SDK_CAPABILITIES.nativeImageInput` (1.39.46: `IMAGE_INPUT_BUSY`,
   `imageTokens`, `imagesCarried`).
 
+A summary written by the host (1.39.53, node 8.79.0, contract v1.2 section 3a):
+- `sessionManager.sendMessagesStreaming(sessionId, { messages, summary: true }, handlers, options)` asks the host to
+  summarise a conversation the caller holds instead of answering it. The conversation may end with any role.
+- The encrypted payload carries exactly `history_compaction: { summary: true }`, the messages, the model and `stream`.
+  maxTokens, temperature, seed and thinking are not sent: the host uses its own settings (at most 2,048 tokens on a
+  131,072 window).
+- Refused here, before anything is sent or billed:
+  - `TOOL_CALLING_INVALID_REQUEST` (`source: 'sdk'`, `details.field`) for non-empty `tools`, or any images;
+  - `CONVERSATION_SUMMARY_UNAVAILABLE` (`source: 'sdk'`) unless the session is encrypted, has no LoRA, and its host
+    says `capabilities.conversationSummary: true`. A host that has not said so may be one before 8.71.0, which would
+    bill the payload as a prompt.
+- `getConversationSummarySupport(sessionId)` returns `'supported' | 'unsupported' | 'unknown'`, read once per session.
+- The summary is `turn.message.content`. `finish_reason` is `stop`, or `length` when cut at the size. It is billed as
+  the reply it is. A conversation too long for a summary is refused `TOKEN_LIMIT_EXCEEDED` (ContextLimitError).
+- `TokenUsageInfo.completionTokens`, the host's own `usage.completion_tokens`, is now passed up on every path, beside
+  `promptTokens`.
+- `HostHistorySettings.conversationSummary: 'on' | 'off' | 'unknown'`. Flag: `SDK_CAPABILITIES.conversationSummary`.
+
+The host's tokens-left figure (1.39.53, node 8.80.0):
+- `TokenUsageInfo.depositTokensLeft` is the tokens the host will still serve on the session's deposit, by its own
+  count. It comes at the end of a complete, deposit-cut or stopped reply.
+  - 0 means the next prompt is refused `DEPOSIT_EXHAUSTED`.
+  - `undefined` means no figure this time (a refused or broken turn, REST, an older host): keep your last one.
+- `SessionInitInfo.depositTokensLeft` (`getSessionInitInfo`, `onSessionInit`) carries the same figure from the
+  encrypted init acknowledgement, when the host already holds a count.
+- Passed through untouched:
+  - before the session's first claim, the figure can fall once by up to 900 tokens more than the reply used;
+  - after a stopped reply it can be one token low, and the next figure is right.
+- Turn it into credits with the session's price.
+- `HostHistorySettings.sessionDepositLeft: 'on' | 'off' | 'unknown'`, from `capabilities.sessionDepositLeft` only.
+  Flag: `SDK_CAPABILITIES.depositTokensLeft`.
+
+Documents and images kept through summarising (1.39.52, node 8.78.0):
+- `TokenUsageInfo` gains `historyDocumentsKept`, `historyDocumentsDropped`, `historyImagesKept` and
+  `historyImagesDropped`, each `Array<[message, ordinal]>`:
+  - `message` is the index of a stored message (0 = the first the host holds, the numbering of
+    `historyMessagesHeld`).
+  - `ordinal` counts that message's `=== FILE: … ===` blocks in text order, or its images in the order they were
+    sent, from 0.
+  - Every attachment of the messages before the window (the summarised part) is in exactly one list of its kind:
+    `…Kept` when the model's input holds it in full this turn, `…Dropped` when not.
+  - An empty list means none of that kind. All four are present together or all undefined (an older node, or a turn
+    the feature does not apply to). Undefined means a document before the window is not in view.
+  - Passed through unchanged. The one check is that every message is below held − used. A shape that fails it leaves
+    all four undefined.
+- `HostHistorySettings` (`getHostHistorySettings`) gains `sessionHistoryKeptDocuments` and
+  `sessionHistoryKeptImages`: `'on' | 'off' | 'unknown'`.
+- What `onTokenUsage` and `getLastTokenUsage` give are copies: changing them changes nothing the SDK keeps.
+- Flag: `SDK_CAPABILITIES.historyKeptAttachments`.
+
+A host that refuses the session (1.39.52, node 8.76.0, feature `host-access-rule`):
+- `HOST_PRIVATE` (a private host whose list does not hold the session's depositor) and `SESSION_WRONG_HOST` (the
+  session was opened for another host) reach the caller as `SDKError` of that code, on every path, with the host's
+  sentence and `details.nodeCode`. REST gives `details.httpStatus` 403, and image requests give `ImageGenerationError`
+  of that code.
+- They are not retryable on that host, and an image prompt is not turned into a chat reply.
+- The SDK ends the session at once, so later prompts are refused locally. It is not a settled session, so
+  `onSessionSettled` does not fire. Open a new session on another host.
+- The host never completes a session it refused, so the SDK returns the deposit itself. `await
+  sessionManager.getRefusedSessionRefund(sessionId)` tells what happened (it never rejects):
+  - `{ outcome: 'completed', txHash }`: this SDK's signer funded the session and the contract's `minTokensFee` is 0,
+    so it completed the session on chain (3 confirmations). The deposit came back whole.
+  - `{ outcome: 'timed-out', txHash }` (1.39.53): our payer funded it through a delegate, which may not complete it.
+    - The SDK waits out the contract's proof window (`proofTimeoutWindow`, by default 300 s from the session's start,
+      plus 15 s), then calls `triggerSessionTimeout` (3 confirmations), and the whole deposit comes back to the payer.
+    - The promise is pending until then. If the process ends first, the deposit stays locked as below.
+    - The transaction is sent by the delegate (gas-free under `FABSTIR_GASLESS`).
+    - Flag: `SDK_CAPABILITIES.refusedSessionTimeout`.
+  - `{ outcome: 'already-ended', status }` (1.39.53): the session had already ended on chain (completed or timed out
+    by someone else), so the deposit is back and nothing was sent.
+  - `{ outcome: 'not-depositor', depositor }`: the depositor is neither this SDK's signer nor its payer, for example a
+    card session, whose depositor is the payment service's vault, which reclaims its own sessions. No transaction is
+    sent.
+  - `{ outcome: 'early-fee', minTokensFee }`: completing would pay that fee to the host that refused, so the SDK did
+    not complete.
+  - `{ outcome: 'failed', error }`.
+- The account a host's rule is compared with, in discovery and AUTO selection, is `sdk.getAccessAccount()`: the
+  payer in delegate mode (`authenticateAsDelegate`, `enableDelegatePayments`), else the signed-in account. It is never
+  the card service's vault. On a card chat the host admits a vault-funded session without checking its list, because
+  the card service applied the same rule to the signed-in user before funding. The SDK and the page therefore agree
+  on the signed-in account, and a card chat does not meet HOST_PRIVATE.
+- Flag: `SDK_CAPABILITIES.hostAccessRefusals`.
+
+A session settled by its host (1.39.51): `sessionManager.onSessionSettled(listener)`
+- The listener gets `{ sessionId, jobId, reason }` once per session, the first time the SDK learns the session is
+  settled. Use it to switch to Continue Chat at once. It returns an unsubscribe function.
+- `reason` is one of:
+  - the node's own (node 8.63.0+). A chat meets `expired` (its lifetime ran out), `last_connection_closed` and
+    `settled_on_chain`; transcodes, renders and training have others.
+  - `refused`: the node's SESSION_SETTLED refusal.
+  - `chain`: the SDK's own chain read.
+- From node 8.74.0 the notice for a connection reading a reply comes after that reply's `stream_end`.
+- A listener that throws affects nothing. Flag: `SDK_CAPABILITIES.sessionSettledEvent`.
+- Nothing in the SDK assumes a session lifetime. The settled guard reads it from the chain, so a card chat opened at
+  14400 s is handled as such.
+
+The deposit guard (1.39.51, node 8.75.0, feature `deposit-guard`):
+- `DEPOSIT_EXHAUSTED`, `DEPOSIT_CHECK_FAILED` and `DEPOSIT_BELOW_MINIMUM` reach the caller as `SDKError` of that
+  code, with the host's sentence and `details.nodeCode`. They come on every chat path: encrypted, plaintext, REST
+  (`details.httpStatus` 402, or 503 for CHECK_FAILED) and a tool-calling turn. On an image request they arrive as
+  `ImageGenerationError` of that code. That includes a prompt the SDK routes to image generation: it is not turned
+  into a text reply.
+- `details.retryable` is true only for `DEPOSIT_CHECK_FAILED`: the host reads the deposit again next turn.
+- `DEPOSIT_EXHAUSTED` means the deposit is used up; open a new session. The session is NOT settled, so
+  `onSessionSettled` does not fire.
+- `DEPOSIT_BELOW_MINIMUM` means a new session's deposit does not cover its first charge.
+- A reply cut because the deposit ran out ends with `finishReason: 'length'` and `TokenUsageInfo.depositExhausted:
+  true`. A reply cut by `maxTokens` has no such flag.
+- Flag: `SDK_CAPABILITIES.depositGuard`.
+
+Private hosts in discovery (1.39.51):
+- A host may state an access rule in its NodeRegistry metadata (`access`):
+  - none, or `{ "mode": "public" }`: public;
+  - `{ "mode": "private", "accounts": ["0x…"] }`: those accounts only, compared without regard to letter case;
+  - anything else: nobody.
+- Discovery with `inRegion: true` leaves out a host whose rule does not admit the signed-in account (the smart
+  account in `aa-signer` sign-in, else the wallet address). That covers `findHostsForModel(s)` and
+  `getAvailableModelsWithHosts`, so counts and the host choice agree, and a model with no remaining host is not
+  offered.
+- AUTO host selection at `startSession` follows the same rule, so the counts and the host choice agree. An explicit
+  `host` is the caller's choice and is not filtered. When only closed hosts remain, `NO_HOSTS_AVAILABLE` says "not
+  open to this account" and lists them in `details.notAdmitted`.
+- The payment service stays the authority (403 `HOST_PRIVATE`). Discovery without `inRegion` (the job managers' own
+  ranking) is unchanged.
+- The rule is kept as read on `HostInfo.metadata.access`. Exported helper: `hostAdmits(metadata, account)`.
+- Flag: `SDK_CAPABILITIES.privateHostDiscovery`.
+
+An image error, read right (1.39.51):
+- The node's `image_generation_error` frame carries `error: { code, message }`. The SDK now reads it, so an
+  `ImageGenerationError` has the host's sentence and code instead of "[object Object]" with IMAGE_GENERATION_FAILED.
+- An unknown code becomes IMAGE_GENERATION_FAILED.
+
+Web search in a regional session (1.39.51, node 8.73.0):
+- An explicit search is allowed when the session's host reports `capabilities.webSearchInRegion` (it searches
+  through an in-region provider alone). An explicit search means `PromptOptions.webSearch: true`, `webSearch()`, or
+  `searchDirect()` to a listed host.
+- The capability is read once per session, and an unread one counts as no. On any other host the search is refused
+  `WEB_SEARCH_REFUSED_IN_REGION` before contact, as before.
+- Automatic detection stays off in a region, and a session-level `webSearch.forceEnabled` stays refused.
+- Flag: `SDK_CAPABILITIES.webSearchInRegion`.
+
 A conversation the caller holds (1.39.50, node 8.72.0):
 - `PromptOptions.clientHeldConversation: true` says the prompt is the WHOLE conversation, held by the caller. The
   encrypted payload then carries `client_held_conversation: true`, and the host puts no stored history in front of

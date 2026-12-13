@@ -85,6 +85,13 @@ export class SessionPool {
     }
   }
 
+  /** A live session of `model`: cached for reuse, or serving a request now (0.10.3 G1: it needs no new allowance). */
+  hasSessionFor(model: string): boolean {
+    if (this.cached.has(model)) return true;
+    for (const entry of this.active) if (entry.session.model === model) return true;
+    return false;
+  }
+
   async acquire(
     model: string,
     adapterConfig: SessionAdapterConfig,
@@ -120,10 +127,12 @@ export class SessionPool {
         const pm = this.config.sdk.getPaymentManager() as any;
         const delegate = await (this.config.signer as any)?.getAddress();
         const { remaining } = await pm.getDelegateAuthorization({ payer: this.config.delegatePayer, delegate });
-        const committedBase = BigInt(Math.round(committed * 1e6)); // USDC base units
-        if (committedBase > BigInt(remaining)) {
+        // The live allowance is what is LEFT: the marketplace drew every open session's deposit from it when that session
+        // opened. So only the new deposit is compared (0.10.3 G1: adding the open ones counted them twice).
+        const depositBase = BigInt(Math.round(depositNum * 1e6)); // USDC base units
+        if (depositBase > BigInt(remaining)) {
           throw capError( // the catch below gives the slot back
-            `Allowance exceeded: committed ${committedBase} would exceed remaining allowance ${remaining}`,
+            `Allowance exceeded: this session's deposit ${depositBase} would exceed the remaining allowance ${remaining}`,
             'CAP_EXCEEDED_ALLOWANCE',
           );
         }

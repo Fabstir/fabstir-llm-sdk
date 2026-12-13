@@ -4,7 +4,7 @@
 // and holds the only payment key; the sandbox may reach its inference routes and never its control plane.
 
 /** How a sandboxed agent may use a daemon route: always, only when asked for, or never. */
-export type SandboxAccess = 'sandbox' | 'optional';
+export type SandboxAccess = 'sandbox' | 'optional' | 'summary';
 
 /**
  * Every route the daemon serves, classified for OpenShell. A test enumerates the routes OpenAIServer and the control
@@ -15,6 +15,9 @@ export const DAEMON_ROUTES: readonly { method: 'GET' | 'POST'; path: string; acc
   { method: 'GET', path: '/v1/models', access: 'sandbox' },
   { method: 'POST', path: '/v1/chat/completions', access: 'sandbox' },
   { method: 'POST', path: '/v1/responses', access: 'sandbox' },
+  // OpenCode's Compact session through the host-summary plugin (0.10.4 CS1): off unless asked for (--summary), so the
+  // profile the node developer tested stays as it is; without it the plugin falls back to OpenCode's own compaction.
+  { method: 'POST', path: '/v1/conversation/summary', access: 'summary' },
   // Spends the allowance on image jobs: off unless the profile asks for it.
   { method: 'POST', path: '/v1/images/generations', access: 'optional' },
 ];
@@ -31,6 +34,8 @@ export interface OpenShellProfileOptions {
   binaries?: readonly string[];
   /** Also allow POST /v1/images/generations. */
   images?: boolean;
+  /** Also allow POST /v1/conversation/summary (0.10.4 CS1: OpenCode's Compact session written by the host). */
+  summary?: boolean;
 }
 
 export const DEFAULT_OPENSHELL_HOST = 'host.openshell.internal';
@@ -44,7 +49,7 @@ const YAML_NON_STRING_RE = /^(?:[0-9]+(?:\.[0-9]+)?|true|false|yes|no|on|off|nul
 
 /** The profile as YAML text. Refuses a port, host or binary that would not survive unquoted in YAML. */
 export function openShellProfile(opts: OpenShellProfileOptions): string {
-  const { port, images = false } = opts;
+  const { port, images = false, summary = false } = opts;
   const host = opts.host ?? DEFAULT_OPENSHELL_HOST;
   const binaries = opts.binaries ?? DEFAULT_OPENSHELL_BINARIES;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`OpenShell profile: port must be an integer in 1..65535, got ${port}`);
@@ -53,7 +58,7 @@ export function openShellProfile(opts: OpenShellProfileOptions): string {
   for (const b of binaries) {
     if (!BINARY_RE.test(b)) throw new Error(`OpenShell profile: binary must be an absolute path without spaces or YAML characters, got ${JSON.stringify(b)}`);
   }
-  const rules = DAEMON_ROUTES.filter((r) => r.access === 'sandbox' || (images && r.access === 'optional'))
+  const rules = DAEMON_ROUTES.filter((r) => r.access === 'sandbox' || (images && r.access === 'optional') || (summary && r.access === 'summary'))
     .map((r) => `      - allow:\n          method: ${r.method}\n          path: ${r.path}\n`).join('');
   return [
     '# OpenShell provider profile: Platformless AI (Fabstir) OpenAI-compatible daemon.\n',
@@ -82,7 +87,7 @@ export function openShellProfile(opts: OpenShellProfileOptions): string {
 }
 
 /**
- * `fabstir-orchestrator openshell-profile [--port N] [--host H] [--binary PATH]... [--images]` → the profile on stdout.
+ * `fabstir-orchestrator openshell-profile [--port N] [--host H] [--binary PATH]... [--images] [--summary]` → the profile on stdout.
  * Port defaults to FABSTIR_OPENAI_PORT (3457). Needs no key, SDK or network.
  */
 export function openShellProfileFromArgs(args: readonly string[], env: Record<string, string | undefined>): string {
@@ -90,6 +95,7 @@ export function openShellProfileFromArgs(args: readonly string[], env: Record<st
   let host: string | undefined;
   const binaries: string[] = [];
   let images = false;
+  let summary = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     const value = () => {
@@ -101,7 +107,8 @@ export function openShellProfileFromArgs(args: readonly string[], env: Record<st
     else if (a === '--host') host = value();
     else if (a === '--binary') binaries.push(value());
     else if (a === '--images') images = true;
-    else throw new Error(`openshell-profile: unknown argument ${a} (use --port, --host, --binary, --images)`);
+    else if (a === '--summary') summary = true;
+    else throw new Error(`openshell-profile: unknown argument ${a} (use --port, --host, --binary, --images, --summary)`);
   }
-  return openShellProfile({ port, host, binaries: binaries.length ? binaries : undefined, images });
+  return openShellProfile({ port, host, binaries: binaries.length ? binaries : undefined, images, summary });
 }

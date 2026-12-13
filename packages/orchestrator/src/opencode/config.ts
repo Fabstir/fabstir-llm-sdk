@@ -3,7 +3,48 @@
 // aliases (`deep`, `fast`: A1), readable names, tools and reasoning on. Shapes follow the published schema
 // (opencode.ai/config.json, read 2026-11-30): the current `providers` shape by default; the deprecated `provider`
 // shape, which OpenCode 1.x reads, with --opencode-v1. No API key: the daemon has no bearer auth (its gate is on chain).
+import { existsSync, mkdirSync, readFileSync, statSync } from 'fs';
+import { join, resolve } from 'path';
+import { homedir } from 'os';
 import { ALIAS_NAMES, AliasName, ModelAliases } from '../openai/model-alias';
+
+/**
+ * The host-summary plugin's FOLDER inside the installed orchestrator (0.10.4 CS1 O8/O9): `<package>/opencode-kit/
+ * opencode-plugin`, from `dist/opencode/config.js` (or `src/opencode/config.ts` under the tests). OpenCode loads a plugin
+ * declared by its folder whose package.json has `exports["."]`; a file path, or a package.json with only "main", is
+ * silently skipped. The folder moves with every install: run opencode-config again after an upgrade.
+ */
+export function hostSummaryPluginDir(): string {
+  return resolve(__dirname, '..', '..', 'opencode-kit', 'opencode-plugin');
+}
+
+/**
+ * Make the folder the host-summary plugin logs to (`<home>/.fabstir`, private), as the opencode-config command does
+ * before printing (review round 1): the plugin appends to its log file and creates no folder. A folder that cannot be
+ * made only loses the log lines; the plugin works without them.
+ */
+export function prepareHostSummaryLog(home: string = homedir(), note?: (message: string) => void): void {
+  const dir = join(home, '.fabstir');
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (err: any) {
+    note?.(`opencode-config: could not create ${dir} (${err?.message ?? err}); the host-summary plugin will write no log`);
+  }
+}
+
+/** The folder, refused if it is not a plugin OpenCode will load (a missing folder or an export it cannot find). */
+function checkedPluginDir(): string {
+  const dir = hostSummaryPluginDir();
+  let entry: unknown;
+  try {
+    if (!statSync(dir).isDirectory()) throw new Error('not a folder');
+    entry = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))?.exports?.['.'];
+  } catch (err: any) {
+    throw new Error(`opencode-config: the host-summary plugin folder ${dir} is missing or unreadable (${err?.message ?? err}); reinstall the orchestrator, or pass --no-host-summary`);
+  }
+  if (typeof entry !== 'string' || !existsSync(join(dir, entry))) {
+    throw new Error(`opencode-config: the host-summary plugin at ${dir} has no exports["."] file; reinstall the orchestrator, or pass --no-host-summary`);
+  }
+  return dir;
+}
 
 export interface OpenCodeConfigOptions {
   port: number;
@@ -19,6 +60,10 @@ export interface OpenCodeConfigOptions {
   output?: number;
   /** Where notes go (the CLI: stderr). */
   note?: (message: string) => void;
+  /** Leave out the host-summary plugin and the compaction key (--no-host-summary; 0.10.4 CS1). */
+  noHostSummary?: boolean;
+  /** The home folder the plugin's log goes under (`<home>/.fabstir`). Default: the user's. */
+  home?: string;
 }
 
 /** The output limit declared by default: the SDK's own default max_tokens from 1.39.40 (owner decision 2026-11-30). */
@@ -76,12 +121,25 @@ export function openCodeConfig(opts: OpenCodeConfigOptions): string {
       compatibility: { reasoningField: 'reasoning_content' },
       models: modelEntries,
     };
+  // OpenCode's Compact session written by the host (0.10.4 CS1 O8). Not for OpenCode 1.x (another plugin system).
+  // background false: otherwise OpenCode writes a compaction ahead of need and throws it away when none follows; with
+  // the host's summary that is a billed turn thrown away, and it pushes the user's conversation out of the host's kept
+  // context. It affects compaction only.
+  let hostSummary = {};
+  if (!v1 && !opts.noHostSummary) {
+    const logDir = join(opts.home ?? homedir(), '.fabstir');   // the CLI makes it (prepareHostSummaryLog)
+    hostSummary = {
+      plugins: [{ package: checkedPluginDir(), options: { baseURL, providerID: PROVIDER_ID, logFile: join(logDir, 'opencode-host-summary.log') } }],
+      compaction: { background: false },
+    };
+  }
   const config = {
     $schema: 'https://opencode.ai/config.json',
     model: `${PROVIDER_ID}/${keys[0]}`,
     // Never share a session: privacy is the product's point (0.9.1 M7).
     share: 'disabled',
     [v1 ? 'provider' : 'providers']: { [PROVIDER_ID]: provider },
+    ...hostSummary,
   };
   return JSON.stringify(config, null, 2) + '\n';
 }
@@ -92,13 +150,14 @@ export function openCodeConfig(opts: OpenCodeConfigOptions): string {
  * FABSTIR_DEEP_MODEL / FABSTIR_FAST_MODEL, as the daemon reads them.
  */
 export function openCodeConfigFromArgs(
-  args: readonly string[], env: Record<string, string | undefined>, note?: (message: string) => void,
+  args: readonly string[], env: Record<string, string | undefined>, note?: (message: string) => void, home?: string,
 ): string {
   let port = Number(env.FABSTIR_OPENAI_PORT ?? '3457');
   let host: string | undefined;
   let v1 = false;
   let context: number | undefined;
   let output: number | undefined;
+  let noHostSummary = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     const value = () => {
@@ -111,10 +170,11 @@ export function openCodeConfigFromArgs(
     else if (a === '--context') context = Number(value());
     else if (a === '--output') output = Number(value());
     else if (a === '--opencode-v1') v1 = true;
-    else throw new Error(`opencode-config: unknown argument ${a} (use --port, --host, --context, --output, --opencode-v1)`);
+    else if (a === '--no-host-summary') noHostSummary = true;
+    else throw new Error(`opencode-config: unknown argument ${a} (use --port, --host, --context, --output, --opencode-v1, --no-host-summary)`);
   }
   return openCodeConfig({
-    port, host, v1, context, output, note,
+    port, host, v1, context, output, note, noHostSummary, home: home ?? (env.HOME || undefined),   // the env given, as for the rest
     models: { deep: env.FABSTIR_DEEP_MODEL || undefined, fast: env.FABSTIR_FAST_MODEL || undefined },
   });
 }

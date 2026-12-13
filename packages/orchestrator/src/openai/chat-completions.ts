@@ -16,7 +16,7 @@ import { failureBody, hostRefusal, logFailure, RequestError } from './errors';
 import { toToolCallingRequest } from './messages-converter';
 import { outcomeOf, ToolCallingPlan, ToolCallingOutcome } from './tool-calling-turn';
 import { toolFormatFor, ToolFormatSetting } from './converter';
-import { messagesProblem, toolsProblem, modelProblem, samplingProblem, functionTools, webSearchOptionsProblem, regionSearchProblem, seedProblem } from './validate';
+import { dropOldestImages, messagesProblem, toolsProblem, modelProblem, samplingProblem, functionTools, webSearchOptionsProblem, regionSearchProblem, seedProblem } from './validate';
 import { ModelQueue, MAX_QUEUED_PER_MODEL, QueueTicket } from './model-queue';
 
 export { MAX_QUEUED_PER_MODEL };
@@ -38,6 +38,8 @@ export interface ChatHandlerConfig {
 export interface ChatDeps {
   pool: SessionPool;
   config: ChatHandlerConfig;
+  /** The model queue, shared with /v1/conversation/summary (0.10.4 CS1 O1). A queue of its own when not given. */
+  queue?: ModelQueue;
 }
 
 export function sendOpenAIError(res: any, status: number, type: string, message: string): void {
@@ -45,9 +47,11 @@ export function sendOpenAIError(res: any, status: number, type: string, message:
 }
 
 export class ChatCompletionsHandler {
-  private readonly queue = new ModelQueue();
+  private readonly queue: ModelQueue;
 
-  constructor(private readonly deps: ChatDeps) {}
+  constructor(private readonly deps: ChatDeps) {
+    this.queue = deps.queue ?? new ModelQueue();
+  }
 
 
   /** Acquire a (warm) session for the model, run the prompt, release back to the pool. */
@@ -64,6 +68,7 @@ export class ChatCompletionsHandler {
     const tap = tapTokens(this.deps.config.traceDir, onToken);
     let finished = false;
     let refused = false; // the host refused before running anything: the session is as it was (0.9.5 O2)
+    let spent = false;   // the reply used up the session's deposit (0.10.2 O1)
     try {
       // A host that does tool calling takes the conversation as contract messages and renders it with its model's own
       // template: no ChatML, no tool-call format chosen here (0.10.0 O1). Other hosts: the ChatML path below, unchanged.
@@ -73,9 +78,10 @@ export class ChatCompletionsHandler {
         const mopts: any = {};
         for (const k of ['temperature', 'seed', 'maxTokens']) if (opts?.[k] !== undefined) mopts[k] = opts[k];
         if (signal) mopts.signal = signal;
-        const { turn, tokensUsed, finishReason } = await adapter.sendMessages(session.sessionId, plan.request, { onDelta: plan.onDelta, onToken: mtap.onToken }, mopts);
+        const { turn, tokensUsed, finishReason, depositExhausted } = await adapter.sendMessages(session.sessionId, plan.request, { onDelta: plan.onDelta, onToken: mtap.onToken }, mopts);
         writeTrace(this.deps.config.traceDir, turn.rawText);
         finished = !turn.cancelled;
+        spent = depositExhausted === true;   // the deposit ran out in this reply: no more turns on the session (0.10.2 O1)
         if (turn.message && !turn.message.deltas_match) {
           console.error(`[fabstir-openai] chat.completions: the host's streamed text and its final message differ (deltas_match false) jobId=${session.jobId}`);
         }
@@ -85,16 +91,18 @@ export class ChatCompletionsHandler {
       const result = await adapter.sendPrompt(session.sessionId, prompt, undefined, tap.onToken, signal ? { ...opts, signal } : opts);
       writeTrace(this.deps.config.traceDir, result.response);
       finished = true;
+      spent = result.depositExhausted === true;
       return result;
     } catch (err) {
       if (tap.seen()) writeTrace(this.deps.config.traceDir, tap.seen());
-      refused = hostRefusal(err) !== undefined;   // a host refusal, or a request found unfit before it was sent
+      const answer = hostRefusal(err);
+      refused = answer !== undefined && !answer.retire;   // a refusal that ran nothing, or a request found unfit before it was sent, keeps the session; a used-up deposit does not (0.10.2 O1)
       throw err;
     } finally {
       // A session whose prompt was cancelled or failed may still receive that prompt's frames: never reuse it. A host
       // refusal ran nothing, and its late stream_end names its own request id, which the next prompt ignores (sdk-core
       // 1.39.47 R1): the session is kept (0.9.5 O2).
-      await this.deps.pool.release(adapter, session, { retire: (!finished && !refused) || signal?.aborted === true });
+      await this.deps.pool.release(adapter, session, { retire: (!finished && !refused) || spent || signal?.aborted === true });
     }
   }
 
@@ -106,6 +114,9 @@ export class ChatCompletionsHandler {
     if (!body.model) {
       return sendOpenAIError(res, 400, 'invalid_request_error', 'Missing required field: model');
     }
+    // Too many images: the oldest are dropped, not the request (0.10.3 M1); the header only on a request that goes ahead
+    const trimmed = dropOldestImages(body.messages);
+    body.messages = trimmed.messages;
     const problem = modelProblem(body.model) ?? messagesProblem(body.messages) ?? toolsProblem(body.tools) ?? samplingProblem(body)
       ?? webSearchOptionsProblem(body.web_search_options) ?? seedProblem(body.seed)
       ?? regionSearchProblem(body.web_search_options != null, this.deps.config.storageRegion);
@@ -116,6 +127,7 @@ export class ChatCompletionsHandler {
     // too; too many in flight → 429, before a stream opens (0.9.2). Released below unless the prompt ran.
     const ticket = this.queue.reserve(model);
     if (!ticket) return sendOpenAIError(res, 429, 'rate_limit_error', `Too many requests are waiting for ${model}; retry shortly`);
+    if (trimmed.dropped > 0) res.setHeader?.('x-fabstir-images-dropped', String(trimmed.dropped));
     try {
       await this.handleReserved(req, res, body, model, ticket);
     } finally {

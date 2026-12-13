@@ -68,9 +68,57 @@ export function samplingProblem(body: Record<string, any>): string | null {
   return null;
 }
 
-/** /v1/chat/completions messages. Null when valid, else the reason. */
 /** The most images one request may carry (0.9.2 review): each URL is fetched and held in memory. */
 export const MAX_IMAGES_PER_REQUEST = 10;
+/** The most inline (data: URL) image bytes kept for one request, all together; the converter's own 20 MB limit. */
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
+/** What stands in a dropped image's place, so the model knows one was there (0.10.3 M1). */
+export const DROPPED_IMAGE_NOTE = "[An image was left out here: this request had more images than the daemon takes.]";
+
+/** The decoded size of a data: URL's payload, without decoding it; 0 for any other URL (its size is known only once fetched). */
+function inlineBytes(url: string): number {
+  if (!url.startsWith('data:')) return 0;
+  const comma = url.indexOf(',');
+  if (comma < 0 || !url.slice(0, comma).includes(';base64')) return Math.max(0, url.length - comma - 1);
+  const b64 = url.slice(comma + 1);
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+/**
+ * 0.10.3 M1: keep the NEWEST images that fit the daemon's limits (10 per request, 20 MB of inline images) and drop the
+ * oldest, each replaced by a text note, instead of refusing the request. Agents send the whole conversation every turn,
+ * so the oldest images are the ones the model needs least. Returns the caller's array itself when nothing is dropped,
+ * else a copy (the caller's messages are not changed). Malformed messages are returned as they are, for
+ * messagesProblem to refuse. Images fetched from a URL count toward the 10; their bytes are checked when fetched.
+ */
+export function dropOldestImages<T>(messages: T): { messages: T; dropped: number } {
+  if (!Array.isArray(messages)) return { messages, dropped: 0 };
+  const images: Array<{ i: number; j: number; bytes: number }> = [];
+  for (const [i, m] of messages.entries()) {
+    if (!isObj(m) || !Array.isArray(m.content)) continue;
+    for (const [j, part] of m.content.entries()) {
+      if (!isObj(part) || part.image_url === undefined) continue;
+      if (!isObj(part.image_url) || typeof part.image_url.url !== 'string') return { messages, dropped: 0 };
+      images.push({ i, j, bytes: inlineBytes(part.image_url.url) });
+    }
+  }
+  const drop = new Set<string>();
+  let kept = 0;
+  let bytes = 0;
+  for (let k = images.length - 1; k >= 0; k--) {   // newest first
+    const img = images[k];
+    if (kept < MAX_IMAGES_PER_REQUEST && bytes + img.bytes <= MAX_INLINE_IMAGE_BYTES) { kept++; bytes += img.bytes; }
+    else drop.add(`${img.i}:${img.j}`);
+  }
+  if (drop.size === 0) return { messages, dropped: 0 };
+  const copy = messages.map((m: any, i: number) => (Array.isArray(m?.content) && m.content.some((_: unknown, j: number) => drop.has(`${i}:${j}`))
+    ? { ...m, content: m.content.map((p: any, j: number) => (drop.has(`${i}:${j}`) ? { type: 'text', text: DROPPED_IMAGE_NOTE } : p)) }
+    : m));
+  return { messages: copy as T, dropped: drop.size };
+}
+
+/** /v1/chat/completions messages. Null when valid, else the reason. */
 
 export function messagesProblem(messages: unknown): string | null {
   if (!Array.isArray(messages)) return 'messages must be an array';

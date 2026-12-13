@@ -79,10 +79,13 @@ import { toServeBackError, firstResponseTimeoutMs } from '../utils/training-serv
 import { submitTrainingWs } from '../utils/training-ws';
 import type { TrainingHandle, TrainingWsOptions } from '../utils/training-ws';
 import type { TrainingJob } from '../types/training.types';
-import { readImageInputSupport, imageInputRefusal, refuseOversizeImageMessage, type ImageInputSupport } from '../utils/host-image-input';
-import { toolCallingRefusal, readToolCallingSupport, TOOL_CALLING_UNAVAILABLE } from '../utils/host-tool-calling';
+import { readImageInputSupport, readHostCapabilities, imageInputRefusal, refuseOversizeImageMessage, type ImageInputSupport } from '../utils/host-image-input';
+import { toolCallingRefusal, readToolCallingSupport, TOOL_CALLING_UNAVAILABLE, readConversationSummarySupport, CONVERSATION_SUMMARY_UNAVAILABLE } from '../utils/host-tool-calling';
+import { sessionRefusal, SESSION_REFUSAL_CODES, HOST_ACCESS_CODES } from '../utils/host-deposit';
+import { hostAdmits } from './HostManager';
 import { aadChunk, aadResponse, aadParsed, aadMessage, readFinalMessage, readChanges, buildToolCallingPayload, chunkRawText } from '../utils/tool-calling';
 import type { ToolCallingRequest, ToolCallingHandlers, ToolCallingTurn, ToolCallingFinalMessage, ToolCallingSupport, ToolCallingOptions } from '../types/tool-calling.types';
+import type { SessionSettledEvent, RefusedSessionRefund } from '../types';
 
 /** A messages turn's own failures, passed to the caller as themselves (1.39.48). */
 const TOOL_TURN_OWN_CODES: ReadonlySet<string> = new Set(['DECRYPTION_FAILED', 'TOOL_CALLING_PROTOCOL_ERROR']);
@@ -157,6 +160,36 @@ function convertModelHashToName(modelHashOrName: string): string {
 /** A count the host sent, or undefined: a missing or malformed count is unknown, never 0 (1.39.39). */
 const countOrUnknown = (value: unknown): number | undefined =>
   (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined);
+
+/** Node 8.78.0 (1.39.52 A1): the four attachment arrays of stream_end.usage, copied, or undefined when any is not an
+ *  array of [message, ordinal] whole-number pairs with message < bound (held − used). All four or none. */
+const ATTACHMENT_FIELDS = [
+  ['history_documents_kept', 'historyDocumentsKept'], ['history_documents_dropped', 'historyDocumentsDropped'],
+  ['history_images_kept', 'historyImagesKept'], ['history_images_dropped', 'historyImagesDropped'],
+] as const;
+/** A usage record whose attachment arrays are not shared with the one the page was given (1.39.52 A1). */
+function ownCopy(usage: TokenUsageInfo): TokenUsageInfo {
+  const copy: any = { ...usage };
+  for (const [, name] of ATTACHMENT_FIELDS) if (Array.isArray(copy[name])) copy[name] = copy[name].map((p: [number, number]) => [p[0], p[1]]);
+  return copy;
+}
+function attachmentView(usage: any, bound: number | undefined): Record<string, Array<[number, number]>> {
+  if (bound === undefined || !usage || ATTACHMENT_FIELDS.every(([wire]) => usage[wire] === undefined)) return {};
+  const view: Record<string, Array<[number, number]>> = {};
+  for (const [wire, name] of ATTACHMENT_FIELDS) {
+    const list = usage[wire];
+    if (!Array.isArray(list)) return {};
+    const pairs: Array<[number, number]> = [];
+    for (const entry of list) {
+      if (!Array.isArray(entry) || entry.length !== 2) return {};
+      const [message, ordinal] = [countOrUnknown(entry[0]), countOrUnknown(entry[1])];
+      if (message === undefined || ordinal === undefined || message >= bound) return {};
+      pairs.push([message, ordinal]);
+    }
+    view[name] = pairs;
+  }
+  return view;
+}
 
 /** Node 8.68.1 `history_compaction.limit_secs`: the host's summary time limit, a whole number 10..600, in ms (1.39.45 C10).
  *  Absent (8.68.0) or anything the node would not send: 0, so the re-arm is the fixed allowance, as on 8.68.0. */
@@ -406,7 +439,23 @@ export class SessionManager implements ISessionManager {
    */
   private sessionCrypto: Map<string, { key: Uint8Array; messageIndex: number }> = new Map();
   /** Reads a session job through the dedicated read provider (FabstirSDKCore wires it), never the wallet (1.39.18 K2). */
-  private sessionJobReader?: (chainId: number) => { getSessionJobOnChain(jobId: bigint): Promise<{ startTime: bigint | number; maxDuration: bigint | number; status?: number | bigint }> };
+  private sessionJobReader?: (chainId: number) => {
+    getSessionJobOnChain(jobId: bigint): Promise<{ startTime: bigint | number; maxDuration: bigint | number; status?: number | bigint; depositor?: string;
+      lastProofTime?: bigint | number; proofTimeoutWindow?: bigint | number }>;
+    // For a session a host refused (1.39.52 H2): the signer's address, minTokensFee, and the depositor's completion
+    signerAddress?(): Promise<string>;
+    getMinTokensFee?(): Promise<bigint>;
+    completeSessionJob?(jobId: number, conversationCID: string): Promise<{ hash: string; wait(confirmations?: number): Promise<unknown> }>;
+    // A refused session our payer funded through a delegate (1.39.53): anyone may time it out once the contract allows
+    triggerSessionTimeout?(jobId: number): Promise<{ hash: string; wait(confirmations?: number): Promise<unknown> }>;
+  };
+  /** The wait before a refused delegate session's timeout (1.39.53 R3): unref'd, so it never keeps a process alive. */
+  private refundSleep = (ms: number): Promise<void> => new Promise((resolve) => {
+    const timer: any = setTimeout(resolve, ms);
+    timer?.unref?.();
+  });
+  /** 1.39.52 H2: the refund of each session a host refused by its access rule, started once (getRefusedSessionRefund). */
+  private refusedRefunds: Map<string, Promise<RefusedSessionRefund>> = new Map();
   /** Sessions the node may have settled since the SDK last read them (1.39.21 S1): the mark's epoch, when it was set, and
    *  whether it is sticky (a job that ended without its result, which the node may still be running). */
   private maySettle: Map<string, { epoch: number; at: number; sticky: boolean }> = new Map();
@@ -451,6 +500,16 @@ export class SessionManager implements ISessionManager {
   /** Each session host's answer on image input (1.39.36 I2), kept once the host answered. */
   private imageInputBySession = new Map<string, ImageInputSupport>();
   private toolCallingBySession = new Map<string, ToolCallingSupport>();   // 1.39.48
+  private conversationSummaryBySession = new Map<string, ToolCallingSupport>();   // 1.39.53 CS1 S2
+  private webSearchInRegionBySession = new Map<string, boolean>();   // 1.39.51 W1
+  // 1.39.51 P1 review: the signed-in account, for the host's own access rule in AUTO selection (as in discovery)
+  private accessAccount: () => string | undefined = () => undefined;
+  setAccessAccount(account: () => string | undefined): void {
+    this.accessAccount = account;
+  }
+  // 1.39.51 E1: the page's listeners for a session being settled, and the sessions already announced (once each)
+  private settledListeners = new Set<(event: SessionSettledEvent) => void>();
+  private settledAnnounced = new Set<string>();
   /** What the host said at each session's last acked init (node 8.67.6 history_messages_held; 1.39.39). */
   private sessionInitInfo = new Map<string, SessionInitInfo>();
   /** The session_init_ack counts (node 8.67.1) per connection that carried an init (1.39.35). */
@@ -615,8 +674,38 @@ export class SessionManager implements ISessionManager {
           pending.reject(this.settledByNodeError(sid, data));
         }
       }
-    } else if (data.type === 'error' && this.settledNoticeNodes.get(sid) === true) {
+    } else if (data.type === 'error' && this.settledNoticeNodes.get(sid) === true && !SESSION_REFUSAL_CODES.has(data.code)) {   // a deposit or access refusal is not a settle sign (1.39.51, 1.39.52)
       this.markMaySettle(sid);   // the node errored on this session: read it before more work (N3)
+    }
+  }
+
+  /**
+   * Tells the page that a session is settled, the first time the SDK learns it (1.39.51 E1), so it can switch to
+   * Continue Chat at once. `reason`:
+   * - the node's own (`expired`, `last_connection_closed`, `settled_on_chain`, and others for transcodes, renders and
+   *   training);
+   * - `refused` for its SESSION_SETTLED refusal;
+   * - `chain` for the SDK's own read.
+   * @returns a function that removes the listener
+   */
+  onSessionSettled(listener: (event: SessionSettledEvent) => void): () => void {
+    this.settledListeners.add(listener);
+    return () => { this.settledListeners.delete(listener); };
+  }
+
+  /** Once per session: the event for its first known settlement. A listener cannot affect the SDK or the others. */
+  private announceSettled(sessionId: string, reason: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || this.settledAnnounced.has(sessionId)) return;
+    this.settledAnnounced.add(sessionId);
+    const event: SessionSettledEvent = { sessionId: BigInt(sessionId), jobId: BigInt(session.jobId), reason };
+    for (const listener of [...this.settledListeners]) {
+      try {
+        const result: unknown = listener(event);
+        if (result && typeof (result as Promise<unknown>).catch === 'function') {
+          (result as Promise<unknown>).catch((err) => console.warn('[SessionManager] onSessionSettled listener rejected:', err));
+        }
+      } catch (err) { console.warn('[SessionManager] onSessionSettled listener threw:', err); }
     }
   }
 
@@ -634,6 +723,7 @@ export class SessionManager implements ISessionManager {
           .catch(err => console.warn('[SessionManager] Failed to persist the settled status:', err));
       }
     }
+    this.announceSettled(sessionId, nodeReason);   // 1.39.51 E1
   }
 
   /**
@@ -657,6 +747,13 @@ export class SessionManager implements ISessionManager {
     if (httpStatus === 403 && code === 'SESSION_AUTH_DENIED') {
       throw new SDKError(parsed?.message || 'session authorisation denied', 'SESSION_AUTH_DENIED',
         { nodeCode: code, sessionId, httpStatus });
+    }
+    if ((httpStatus === 402 || httpStatus === 503) && SESSION_REFUSAL_CODES.has(code) && !HOST_ACCESS_CODES.has(code)) {   // node 8.75.0 deposit guard (1.39.51 D1)
+      throw sessionRefusal(new SDKError(parsed?.message || code, 'REQUEST_ERROR', { nodeCode: code }), { sessionId, httpStatus })!;
+    }
+    if (httpStatus === 403 && HOST_ACCESS_CODES.has(code)) {   // node 8.76.0 access rule (1.39.52 H1)
+      this.startRefusedRefund(sessionId);
+      throw sessionRefusal(new SDKError(parsed?.message || code, 'REQUEST_ERROR', { nodeCode: code }), { sessionId, httpStatus })!;
     }
     if (httpStatus === 400 && code === TOOL_CALLING_UNAVAILABLE) {   // node 8.70.0 qwen4 hosts (1.39.47 T1)
       throw new SDKError(parsed?.message || code, code, { nodeCode: code, retryable: false, sessionId, httpStatus });
@@ -754,6 +851,7 @@ export class SessionManager implements ISessionManager {
         this.storageManager.updateConversationMetadata(sessionId, { status: 'completed', endTime: session.endTime })
           .catch(err => console.warn('[SessionManager] Failed to persist the settled status:', err));
       }
+      this.announceSettled(sessionId, 'chain');   // 1.39.51 E1
       throw new SDKError(`Session ${sessionId} was settled on chain; open a new session`, 'SESSION_NOT_ACTIVE',
         { reason: 'SETTLED_ON_CHAIN', sessionId, status, retryable: false });
     }
@@ -828,6 +926,9 @@ export class SessionManager implements ISessionManager {
     this.jobCompletionNodes.delete(sessionId);
     this.imageInputBySession.delete(sessionId);
     this.toolCallingBySession.delete(sessionId);
+    this.conversationSummaryBySession.delete(sessionId);
+    this.webSearchInRegionBySession.delete(sessionId);
+    this.settledAnnounced.delete(sessionId);   // a new record for this id may be settled again (1.39.51 E1)
     this.sessionInitInfo.delete(sessionId);
     this.holdsKeyProbeFailedAt.delete(sessionId);
     if (this.wsSessionId === sessionId) {
@@ -1085,8 +1186,9 @@ export class SessionManager implements ISessionManager {
       // choice is made as before over them (a preference, not a requirement: a ChatML host still serves an agent).
       let preferring = config.preferHostCapability === 'toolCalling';
       const notCapable: string[] = [];
+      const notAdmitted: string[] = [];   // hosts whose own access rule leaves this account out (1.39.51 P1 review)
       for (;;) {
-        const excluded = [...unreachable.map((u) => u.host), ...outsideRegion, ...(preferring ? notCapable : [])];
+        const excluded = [...unreachable.map((u) => u.host), ...outsideRegion, ...notAdmitted, ...(preferring ? notCapable : [])];
         const selectedHost = allow   // Global: called exactly as before 1.39.27
           ? await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded, allow)
           : await this.hostSelectionService.selectHostForModel(modelIdForSelection, mode, preferredHostAddress, excluded);
@@ -1096,15 +1198,21 @@ export class SessionManager implements ISessionManager {
             preferring = false;
             continue;
           }
-          if (this.regionPolicy.restricted && unreachable.length === 0) {
+          if (this.regionPolicy.restricted && unreachable.length === 0 && notAdmitted.length === 0) {
             // Or, with no usable list any more (it expired meanwhile): that refusal instead (1.39.37).
             throw this.regionPolicy.noneListed('session', `no host on this region's list serves model "${model}" — no session opened`);
           }
-          const skipped = unreachable.length ? `; did not answer: ${unreachable.map((u) => u.host).join(', ')}` : '';
-          throw new SDKError(`No hosts available for model "${model}" (hash: ${modelIdForSelection})${skipped}`, 'NO_HOSTS_AVAILABLE', { unreachable });
+          const skipped = (unreachable.length ? `; did not answer: ${unreachable.map((u) => u.host).join(', ')}` : '')
+            + (notAdmitted.length ? `; not open to this account: ${notAdmitted.join(', ')}` : '');
+          throw new SDKError(`No hosts available for model "${model}" (hash: ${modelIdForSelection})${skipped}`, 'NO_HOSTS_AVAILABLE', { unreachable, ...(notAdmitted.length ? { notAdmitted } : {}) });
         }
         if (allow && !allow(selectedHost)) {
           outsideRegion.push(selectedHost.address);
+          continue;
+        }
+        // The host's own access rule, as discovery applies it: counts and the host choice agree (1.39.51 P1 review)
+        if (!hostAdmits((selectedHost as any).metadata, this.accessAccount())) {
+          notAdmitted.push(selectedHost.address);
           continue;
         }
         if (endpoint) { // an endpoint the caller passed is used as given (transformed, as before) — not probed
@@ -1704,7 +1812,10 @@ export class SessionManager implements ISessionManager {
     }
 
     this.refuseIfNoLongerActive(sessionId.toString(), session);   // names a settled session's reason (1.39.22)
-    if (this.regionPolicy.regional) this.resolveSearch(session, prompt, options);   // explicit search refused before contact (1.39.27)
+    // In a region: an explicit search is refused before contact, unless the host searches in region (1.39.27; 1.39.51 W1)
+    const regionalSearch = this.regionPolicy.regional
+      ? this.resolveSearch(session, prompt, options, await this.regionalSearchAllowed(sessionId.toString(), session, sessionId, options))
+      : undefined;
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionId.toString(), session, { rest: true });   // 1.39.21 S2; REST: refused by the node only with session-settled-rest (1.39.23 R1)
 
@@ -1732,7 +1843,7 @@ export class SessionManager implements ISessionManager {
         job_id: Number(session.jobId),
         chain_id: session.chainId,
         ...(options?.thinking ? { thinking: options.thinking } : {}),   // as streamResponse sends it (1.39.23 review)
-        ...this.regionalNoSearch(),
+        ...this.regionalSearchFields(regionalSearch),
       };
       
       
@@ -1794,7 +1905,7 @@ export class SessionManager implements ISessionManager {
       return response;
     } catch (error: any) {
       // The node's REST refusals reach the caller as themselves (1.39.23 R2; tools 1.39.47 T1)
-      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED' || error?.code === TOOL_CALLING_UNAVAILABLE) throw error;
+      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED' || error?.code === TOOL_CALLING_UNAVAILABLE || SESSION_REFUSAL_CODES.has(error?.code)) throw error;
       throw new SDKError(
         `Failed to send prompt: ${error.message}`,
         'PROMPT_SEND_ERROR',
@@ -1868,7 +1979,7 @@ export class SessionManager implements ISessionManager {
     }
     // Web search, decided on the user's text — never on the RAG documents (1.39.2) — and before any contact: in a storage
     // region an explicit request is refused here, not after the socket opened (1.39.27).
-    const search = this.resolveSearch(session, prompt, options);
+    const search = this.resolveSearch(session, prompt, options, await this.regionalSearchAllowed(sessionIdStr, session, sessionId, options));
     // Before image routing, which swallows generateImage's errors into the LLM path.
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionIdStr, session);   // 1.39.21 S2
@@ -1897,6 +2008,8 @@ export class SessionManager implements ISessionManager {
         // Nor is a host-gate refusal (1.39.37): the list changed or expired since the check above, and falling back
         // would send the prompt to a host the region no longer allows.
         if (HOST_GATE_CODES.has(code)) throw imgErr;
+        // Nor a deposit refusal (node 8.75.0): a picture the deposit cannot pay for must not turn into a billed text reply
+        if (SESSION_REFUSAL_CODES.has(code)) throw imgErr;   // nor the host's access rule (1.39.52 I2): refused again on chat
         console.warn(`[SDK:sendPromptStreaming] Image generation failed, falling back to LLM:`, imgErr);
       }
     }
@@ -2503,6 +2616,11 @@ export class SessionManager implements ISessionManager {
     if (imageRefusal) return imageRefusal;
     const toolsRefusal = toolCallingRefusal(error);   // node 8.70.0 qwen4 hosts (1.39.47 T1); 8.71.0 invalid request (1.39.48)
     if (toolsRefusal) return toolsRefusal;
+    const refusal = sessionRefusal(error);   // node 8.75.0 deposit guard (1.39.51 D1); 8.76.0 access rule (1.39.52 H1)
+    if (refusal) {
+      if (HOST_ACCESS_CODES.has(refusal.code)) this.startRefusedRefund(sessionIdStr);
+      return refusal;
+    }
     // The SDK's own host-gate and region refusals keep their codes (1.39.27)
     if (HOST_GATE_CODES.has(error?.code) || error?.code === 'WEB_SEARCH_REFUSED_IN_REGION') return error;
     // 1.39.21: the settled-session refusals reach the caller as themselves (open a new session / retry the read)
@@ -2541,10 +2659,14 @@ export class SessionManager implements ISessionManager {
     query: string,
     numResults: number = 10
   ): Promise<SearchApiResponse> {
-    this.refuseWebSearchInRegion('webSearch()');   // 1.39.27
     const session = this.getSession(sessionId.toString());
     if (!session) {
       throw new SDKError(`Session ${sessionId} not found`, 'SESSION_NOT_FOUND');
+    }
+    // In a region, only on a host that searches in region (1.39.27; 1.39.51 W1)
+    if (this.regionPolicy.regional
+      && !(session.endpoint && await this.searchesInRegion(SessionManager.nodeRestBase(session.endpoint), sessionId.toString(), session.provider))) {
+      this.refuseWebSearchInRegion('webSearch()');
     }
     // Any form a session's endpoint takes (http(s), ws(s), a trailing /v1/ws)
     const httpBase = SessionManager.nodeRestBase(this.requireEndpoint(session, sessionId));
@@ -2577,7 +2699,10 @@ export class SessionManager implements ISessionManager {
     query: string,
     options: { numResults?: number; chainId?: number } = {}
   ): Promise<SearchApiResponse> {
-    this.refuseWebSearchInRegion('searchDirect()');   // 1.39.27
+    // In a region, only on a listed host that searches in region; an unlisted one is never contacted (1.39.27; 1.39.51 W1)
+    if (this.regionPolicy.regional && !(await this.searchesInRegion(SessionManager.nodeRestBase(hostUrl)))) {
+      this.refuseWebSearchInRegion('searchDirect()');
+    }
     // Validate query
     if (!query || query.trim().length === 0 || query.length > 500) {
       throw new WebSearchError('Query must be 1-500 characters', 'invalid_query');
@@ -3098,7 +3223,9 @@ export class SessionManager implements ISessionManager {
           // Node 8.67.6 (history-view-counts): how many messages the host holds for the session now. Every ack replaces
           // the last, so an init that reports nothing reads as unknown, never as an older count or as 0 (1.39.39).
           const held = countOrUnknown(data.history_messages_held);
-          this.sessionInitInfo.set(sessionId.toString(), { ...(held === undefined ? {} : { historyMessagesHeld: held }), at: Date.now() });
+          const left = countOrUnknown(data.deposit_tokens_left);   // node 8.80.0 (1.39.53 CL1 L2)
+          this.sessionInitInfo.set(sessionId.toString(), { ...(held === undefined ? {} : { historyMessagesHeld: held }),
+            ...(left === undefined ? {} : { depositTokensLeft: left }), at: Date.now() });
           // Bind the key's lifetime to the connection that carried the init. The
           // node registered it against this connection; a later one has no
           // session for it.
@@ -3290,11 +3417,19 @@ export class SessionManager implements ISessionManager {
     });
     if (request.images && request.images.length > 0) validateImageAttachments(request.images);
     const endpoint = this.requireEndpoint(session, sessionId);
-    const unavailable = (why: string) => new SDKError(`${why} Nothing was sent or billed.`, TOOL_CALLING_UNAVAILABLE,
-      { source: 'sdk', retryable: false, sessionId: sessionIdStr });
-    if (!session.encryption) throw unavailable('Tool calling by the host needs an encrypted session.');
-    if (session.lora !== undefined) throw unavailable('Tool calling answers with the base model only, and this session has a LoRA adapter.');
-    if ((await this.toolCallingSupportFor(sessionIdStr, endpoint)) !== 'supported') {
+    // A summary request (1.39.53 CS1 S2) has its own capability and code: a host that has not said conversationSummary
+    // true may be one before 8.71.0, which would answer the payload's text as a prompt and bill it
+    const summary = request.summary === true;
+    const unavailable = (why: string) => new SDKError(`${why} Nothing was sent or billed.`,
+      summary ? CONVERSATION_SUMMARY_UNAVAILABLE : TOOL_CALLING_UNAVAILABLE, { source: 'sdk', retryable: false, sessionId: sessionIdStr });
+    const what = summary ? 'A summary by the host' : 'Tool calling by the host';
+    if (!session.encryption) throw unavailable(`${what} needs an encrypted session.`);
+    if (session.lora !== undefined) throw unavailable(`${what} answers with the base model only, and this session has a LoRA adapter.`);
+    if (summary) {
+      if ((await this.conversationSummarySupportFor(sessionIdStr, endpoint)) !== 'supported') {
+        throw unavailable('This host has not said it writes summaries on request (capabilities.conversationSummary in /v1/version).');
+      }
+    } else if ((await this.toolCallingSupportFor(sessionIdStr, endpoint)) !== 'supported') {
       throw unavailable('This host has not said it does tool calling (capabilities.toolCalling in /v1/version).');
     }
     await this.refuseIfSettledOnChain(sessionIdStr, session);
@@ -3318,6 +3453,23 @@ export class SessionManager implements ISessionManager {
     const session = this.sessions.get(sessionIdStr);
     if (!session) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
     return this.toolCallingSupportFor(sessionIdStr, this.requireEndpoint(session, sessionId));
+  }
+
+  /** Whether the session's host writes a summary on request (contract v1.2 section 2, node 8.79.0; 1.39.53 CS1 S2): read
+   *  once per session once the host answers. Anything but 'supported' means a summary request is refused here. */
+  async getConversationSummarySupport(sessionId: bigint): Promise<ToolCallingSupport> {
+    const sessionIdStr = sessionId.toString();
+    const session = this.sessions.get(sessionIdStr);
+    if (!session) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
+    return this.conversationSummarySupportFor(sessionIdStr, this.requireEndpoint(session, sessionId));
+  }
+
+  private async conversationSummarySupportFor(sessionIdStr: string, endpoint: string): Promise<ToolCallingSupport> {
+    const known = this.conversationSummaryBySession.get(sessionIdStr);
+    if (known !== undefined) return known;
+    const read = await readConversationSummarySupport(SessionManager.nodeRestBase(endpoint));
+    if (read.answered) this.conversationSummaryBySession.set(sessionIdStr, read.support);
+    return read.support;
   }
 
   private async toolCallingSupportFor(sessionIdStr: string, endpoint: string): Promise<ToolCallingSupport> {
@@ -3838,7 +3990,10 @@ export class SessionManager implements ISessionManager {
     }
 
     this.refuseIfNoLongerActive(sessionId.toString(), session);   // names a settled session's reason (1.39.22)
-    if (this.regionPolicy.regional) this.resolveSearch(session, prompt, options);   // explicit search refused before contact (1.39.27)
+    // In a region: an explicit search is refused before contact, unless the host searches in region (1.39.27; 1.39.51 W1)
+    const regionalSearch = this.regionPolicy.regional
+      ? this.resolveSearch(session, prompt, options, await this.regionalSearchAllowed(sessionId.toString(), session, sessionId, options))
+      : undefined;
     const endpoint = this.requireEndpoint(session, sessionId);
     await this.refuseIfSettledOnChain(sessionId.toString(), session, { rest: true });   // 1.39.21 S2; REST: refused by the node only with session-settled-rest (1.39.23 R1)
 
@@ -3863,7 +4018,7 @@ export class SessionManager implements ISessionManager {
         job_id: Number(session.jobId),
         chain_id: session.chainId,
         ...(options?.thinking ? { thinking: options.thinking } : {}),
-        ...this.regionalNoSearch(),
+        ...this.regionalSearchFields(regionalSearch),
       };
       
       const fetchResponse = await fetch(inferenceUrl, {
@@ -3905,7 +4060,7 @@ export class SessionManager implements ISessionManager {
       ]).catch(err => console.warn('[SessionManager] Failed to store the exchange:', err));
     } catch (error: any) {
       // The node's REST refusals reach the caller as themselves (1.39.23 R2; tools 1.39.47 T1)
-      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED' || error?.code === TOOL_CALLING_UNAVAILABLE) throw error;
+      if (error?.code === 'SESSION_NOT_ACTIVE' || error?.code === 'SESSION_AUTH_DENIED' || error?.code === TOOL_CALLING_UNAVAILABLE || SESSION_REFUSAL_CODES.has(error?.code)) throw error;
       throw new SDKError(
         `Failed to stream response: ${error.message}`,
         'STREAM_ERROR',
@@ -3972,20 +4127,27 @@ export class SessionManager implements ISessionManager {
     const pairOk = held !== undefined && used !== undefined && used <= held;
     const tripleOk = pairOk && (summarisedRaw === undefined || (summarised !== undefined && summarised + used! <= held!));
     const historyView = tripleOk
-      ? { historyMessagesHeld: held, historyMessagesUsed: used, ...(summarised === undefined ? {} : { historyMessagesSummarised: summarised }) } : {};
+      ? { historyMessagesHeld: held, historyMessagesUsed: used, ...(summarised === undefined ? {} : { historyMessagesSummarised: summarised }),
+          ...attachmentView(usageObj, held! - used!) } : {};   // node 8.78.0 kept attachments, only beside a valid view (1.39.52 A1)
 
     // Node 8.69.0: images in the turn's input (never billed) and images a regenerate kept; each only as a valid count (1.39.46 V3)
     const imageTokens = countOrUnknown(usageObj?.image_tokens);
     const imagesCarried = countOrUnknown(usageObj?.images_carried);
     const imageView = { ...(imageTokens === undefined ? {} : { imageTokens }), ...(imagesCarried === undefined ? {} : { imagesCarried }) };
 
+    // Node 8.80.0: the host's tokens-left figure, at the TOP of stream_end (never in usage), 0 kept (1.39.53 CL1 L1)
+    const depositTokensLeft = countOrUnknown(data?.deposit_tokens_left);
     const usage: TokenUsageInfo = {
       llmTokens, vlmTokens, imageGenTokens: 0, totalTokens,
-      promptTokens, contextWindowSize, contextUtilization, finishReason, ...historyView, ...imageView
+      promptTokens, contextWindowSize, contextUtilization, finishReason, ...historyView, ...imageView,
+      ...(countOrUnknown(completionTokens) === undefined ? {} : { completionTokens }),   // the host's own count (1.39.53 S3)
+      ...(depositTokensLeft === undefined ? {} : { depositTokensLeft }),
+      // node 8.75.0: a reply cut because the session's deposit is used up (finish_reason is then 'length') (1.39.51 D2)
+      ...(data?.deposit_exhausted === true ? { depositExhausted: true } : {}),
     };
 
     session.totalTokens += totalTokens;
-    session.lastTokenUsage = usage;
+    session.lastTokenUsage = ownCopy(usage);   // the arrays are the SDK's own: a page changing its copy changes nothing here (1.39.52)
     if (promptTokens != null) session.lastPromptTokens = promptTokens;
     if (contextWindowSize != null) session.contextWindowSize = contextWindowSize;
     session.lastFinishReason = finishReason ?? null;
@@ -4016,12 +4178,106 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * The refund of a session its host refused by its access rule (node 8.76.0 HOST_PRIVATE / SESSION_WRONG_HOST; 1.39.52
+   * H2), or undefined when the session was never refused that way. The SDK starts it itself, once, when the refusal
+   * arrives; the host never completes a session it refused, so otherwise the deposit stays locked until timeout.
+   * - `completed`: this SDK's signer is the session's depositor and the contract's minTokensFee is 0, so it completed the
+   *   session on chain (3 confirmations) and the deposit came back whole.
+   * - `timed-out`: our payer funded it through a delegate (the depositor is this SDK's access account), which cannot
+   *   complete it, so the SDK waited out the contract's proof window (by default 300 s from the session's start, plus
+   *   15 s) and called triggerSessionTimeout (3 confirmations); the whole deposit came back to the payer (1.39.53).
+   *   Pending until then; if the process ends first, the deposit stays locked as for `not-depositor`.
+   * - `already-ended`: the session had already ended on chain (status 1 Completed or 2 TimedOut), before or during the
+   *   wait: the deposit is back; nothing was sent (1.39.53 review).
+   * - `not-depositor`: the depositor is neither this SDK's signer nor its payer (e.g. a card session: the payment
+   *   service's vault, which reclaims its own sessions). No transaction is sent. The deposit stays locked until the
+   *   depositor completes the session or someone calls the contract's triggerSessionTimeout once it allows.
+   * - `early-fee`: minTokensFee is above 0. Completing would pay that fee to the host that refused, so it was not done;
+   *   the deposit stays locked as for `not-depositor`.
+   * - `failed`: a read or the completion failed (`error`). The session stays ended; the deposit stays locked as above.
+   * Never rejects.
+   */
+  getRefusedSessionRefund(sessionId: bigint | string): Promise<RefusedSessionRefund> | undefined {
+    return this.refusedRefunds.get(String(sessionId));
+  }
+
+  /** 1.39.52 H2: end a session its host refused, and start its refund (once). Never throws. */
+  private startRefusedRefund(sessionIdStr: string): void {
+    if (this.refusedRefunds.has(sessionIdStr)) return;
+    const session = this.sessions.get(sessionIdStr);
+    if (!session) return;
+    session.status = 'ended';   // nothing new on it, at once: the host will refuse every turn
+    session.endTime = Date.now();
+    this.refusedRefunds.set(sessionIdStr, this.refundRefusedSession(sessionIdStr, session));
+  }
+
+  private async refundRefusedSession(sessionIdStr: string, session: any): Promise<RefusedSessionRefund> {
+    try {
+      await this.endSession(BigInt(sessionIdStr)).catch((err) => console.warn('[SessionManager] ending a refused session:', err));
+      if (!this.sessionJobReader) throw new SDKError('No session job reader is wired', 'PROVIDER_ERROR');
+      const chain = this.sessionJobReader(session.chainId);
+      if (!chain.signerAddress || !chain.getMinTokensFee || !chain.completeSessionJob) {
+        throw new SDKError('The session job reader cannot complete a session', 'PROVIDER_ERROR');
+      }
+      const job = await chain.getSessionJobOnChain(BigInt(session.jobId));
+      const signer = await chain.signerAddress();
+      if (typeof job.depositor !== 'string' || job.depositor.toLowerCase() !== signer.toLowerCase()) {
+        // Our payer's session, funded through a delegate (the depositor is this SDK's access account, never a card vault):
+        // the delegate cannot complete it, but anyone may time it out (1.39.53 R1). Anything else is left alone (R2).
+        const payer = this.accessAccount();
+        if (typeof job.depositor === 'string' && typeof payer === 'string' && job.depositor.toLowerCase() === payer.toLowerCase() && chain.triggerSessionTimeout) {
+          return await this.timeOutRefusedSession(chain, session, job);
+        }
+        return { outcome: 'not-depositor', depositor: String(job.depositor) };
+      }
+      const minTokensFee = await chain.getMinTokensFee();
+      if (minTokensFee !== 0n) return { outcome: 'early-fee', minTokensFee };
+      const tx = await chain.completeSessionJob(Number(session.jobId), '');
+      await tx.wait(3);
+      return { outcome: 'completed', txHash: tx.hash };
+    } catch (error: any) {
+      console.warn('[SessionManager] refund of a refused session failed:', error);
+      return { outcome: 'failed', error: error instanceof Error ? error : new Error(String(error)) };
+    }
+  }
+
+  /**
+   * 1.39.53 R1/R3 (the contracts developer's rule, 13 Dec 2026): `triggerSessionTimeout` succeeds once
+   * now > lastProofTime + proofTimeoutWindow (a stored 0 = 300 s) or now > startTime + maxDuration, both strict. A
+   * refused session was never proved, so the depositor gets the whole deposit back. Waits out the earlier deadline plus
+   * 15 s (strictness, clock drift); a "Not timeout" revert is retried once 30 s later.
+   */
+  private async timeOutRefusedSession(chain: any, session: any, job: any): Promise<RefusedSessionRefund> {
+    // Already ended on chain (completed by the payer, or timed out by anyone): the deposit is back; nothing to send
+    if (Number(job.status ?? 0) !== 0) return { outcome: 'already-ended', status: Number(job.status) };
+    const window = Number(job.proofTimeoutWindow ?? 0) || 300;
+    const deadline = Math.min(Number(job.lastProofTime ?? job.startTime) + window, Number(job.startTime) + Number(job.maxDuration));
+    const waitMs = Math.max(0, (deadline + 15) * 1000 - Date.now());
+    if (waitMs > 0) await this.refundSleep(waitMs);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const tx = await chain.triggerSessionTimeout(Number(session.jobId));
+        await tx.wait(3);
+        return { outcome: 'timed-out', txHash: tx.hash };
+      } catch (error: any) {
+        // Ended by someone else during the wait: not a failure, the payer has the deposit back (review)
+        const now = await chain.getSessionJobOnChain(BigInt(session.jobId)).catch(() => undefined);
+        if (now && Number(now.status ?? 0) !== 0) return { outcome: 'already-ended', status: Number(now.status) };
+        // The chain's clock behind ours; a gasless delegate's bundler reports the revert in its own words (review)
+        const text = String(error?.message ?? error);
+        if (attempt === 0 && /Not timeout|bundler rejected UserOp/.test(text)) { await this.refundSleep(30_000); continue; }
+        throw error;
+      }
+    }
+  }
+
+  /**
    * Get the token usage info from the last completed prompt for a session.
    * Returns undefined if no prompt has been completed yet.
    */
   getLastTokenUsage(sessionId: bigint): TokenUsageInfo | undefined {
     const session = this.sessions.get(sessionId.toString());
-    return session?.lastTokenUsage;
+    return session?.lastTokenUsage ? ownCopy(session.lastTokenUsage) : undefined;   // a copy each time (1.39.52 review)
   }
 
   /**
@@ -4066,6 +4322,7 @@ export class SessionManager implements ISessionManager {
     this.lastGatedAt.clear();
     this.imageInputBySession.clear();
     this.toolCallingBySession.clear();   // 1.39.48 review round 1
+    this.conversationSummaryBySession.clear();   // 1.39.53
     this.sessionInitInfo.clear();
     if (this.wsClient?.isConnected()) {
       this.wsClient.disconnect();
@@ -5232,7 +5489,7 @@ export class SessionManager implements ISessionManager {
           totalTokens: imageGenTokens,
         };
         session.totalTokens += imageGenTokens;
-        session.lastTokenUsage = usage;
+        session.lastTokenUsage = ownCopy(usage);
         console.warn(`[SDK:generateImage:18b] Billing: ${genUnits} genUnits = ${imageGenTokens} imageGenTokens, session totalTokens=${session.totalTokens}`);
       }
 
@@ -5241,6 +5498,7 @@ export class SessionManager implements ISessionManager {
       console.error(`[SDK:generateImage:19] generateImageWs FAILED: ${err.message}`, err);
       // The node refused it on a settled session: the listener has settled it; say so (1.39.22 N2)
       if (this.settledByNode.has(sessionId)) throw this.settledByNodeError(sessionId);
+      if (HOST_ACCESS_CODES.has(err?.code)) this.startRefusedRefund(sessionId);   // 1.39.52 H2: an image request refused too
       throw err;
     }
   }
@@ -5295,13 +5553,35 @@ export class SessionManager implements ISessionManager {
   }
 
   /** Whether a prompt searches, decided on the user's text and the storage region (1.39.27: off, explicit refused). */
-  private resolveSearch(session: { webSearch?: SessionState['webSearch'] }, prompt: string, options?: PromptOptions) {
-    return resolveWebSearch(session.webSearch, prompt, options, this.regionPolicy.region);
+  private resolveSearch(session: { webSearch?: SessionState['webSearch'] }, prompt: string, options?: PromptOptions, hostSearchesInRegion = false) {
+    return resolveWebSearch(session.webSearch, prompt, options, this.regionPolicy.region, hostSearchesInRegion);
   }
 
-  /** The REST body's search fields in a region: none, said explicitly (the node also searches on its own text match). */
-  private regionalNoSearch(): { web_search?: false; max_searches?: 0 } {
-    return this.regionPolicy.regional ? { web_search: false, max_searches: 0 } : {};
+  /**
+   * In a region, whether an explicit search may go to this session's host: it reports capabilities.webSearchInRegion
+   * (node 8.73.0; 1.39.51 W1). Read only when asked, once per session once the host answers; unread counts as no.
+   */
+  private async regionalSearchAllowed(sessionIdStr: string, session: SessionState, sessionId: bigint, options?: PromptOptions): Promise<boolean> {
+    if (!this.regionPolicy.regional || options?.webSearch !== true || !session.endpoint) return false;
+    return this.searchesInRegion(SessionManager.nodeRestBase(session.endpoint), sessionIdStr, session.provider);
+  }
+
+  /** Only a host the region allows is asked; any other counts as no, and is never contacted (1.39.51 W1, review). */
+  private async searchesInRegion(httpUrl: string, sessionIdStr?: string, address?: string): Promise<boolean> {
+    if (!this.regionPolicy.allows({ address, endpoint: httpUrl }, this.endpointTransform)) return false;
+    const known = sessionIdStr === undefined ? undefined : this.webSearchInRegionBySession.get(sessionIdStr);
+    if (known !== undefined) return known;
+    const read = await readHostCapabilities(httpUrl);
+    const value = read.capabilities?.webSearchInRegion === true;
+    if (read.answered && sessionIdStr !== undefined) this.webSearchInRegionBySession.set(sessionIdStr, value);
+    return value;
+  }
+
+  /** The REST body's search fields in a region, said explicitly (the node also searches on its own text match): none,
+   *  unless an explicit search is allowed on a host that searches in region (1.39.51 W1). Global: nothing, as before. */
+  private regionalSearchFields(search?: { enabled: boolean; maxSearches: number }): { web_search?: boolean; max_searches?: number } {
+    if (!this.regionPolicy.regional) return {};
+    return search?.enabled ? { web_search: true, max_searches: search.maxSearches } : { web_search: false, max_searches: 0 };
   }
 
   /** In a region, web search is refused (it sends prompt text to a provider outside the region). */

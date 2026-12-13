@@ -118,3 +118,26 @@ describe('images/generations (4.5)', () => {
     expect(sdk._sessionManager.generateImage).toHaveBeenCalledWith('7', 'a cat', { size: '512x512', steps: 4 });
   });
 });
+
+describe('0.10.2 O1: a deposit refusal on an image request (node 8.75.0)', () => {
+  const handlerWith = (code: string) => {
+    const release = vi.fn(async () => {});
+    const acquire = vi.fn(async () => ({ adapter: { generateImage: async () => { const e: any = new Error(`host said ${code}`); e.code = code; throw e; } }, session: { sessionId: 7n } }));
+    return { release, handler: new ImagesHandler({ pool: { acquire, release } as any, config: { chainId: 84532, depositAmount: '1', imageModel: 'img-model' } }) };
+  };
+  it('DEPOSIT_EXHAUSTED: 503, and the session is retired (an image session takes only image work)', async () => {
+    const { release, handler } = handlerWith('DEPOSIT_EXHAUSTED');
+    const r = res();
+    await handler.handle({ body: { prompt: 'a cat' } } as any, r);
+    expect(r.status).toHaveBeenCalledWith(503);
+    expect(r.body.error.code).toBe('DEPOSIT_EXHAUSTED');
+    expect(release).toHaveBeenCalledWith(expect.anything(), expect.anything(), { retire: true });
+  });
+  it('DEPOSIT_CHECK_FAILED: 503, the session kept', async () => {
+    const { release, handler } = handlerWith('DEPOSIT_CHECK_FAILED');
+    const r = res();
+    await handler.handle({ body: { prompt: 'a cat' } } as any, r);
+    expect(r.status).toHaveBeenCalledWith(503);
+    expect(release.mock.calls[0][2]?.retire ?? false).toBe(false);
+  });
+});

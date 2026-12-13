@@ -81,6 +81,20 @@ export function buildToolCallingPayload(
   if (!Array.isArray(request?.messages) || request.messages.length === 0) {
     throw invalid('messages must be a non-empty array', 'messages');
   }
+  if (request.summary !== undefined && request.summary !== true) {
+    // Only `true` asks for a summary: anything else would be sent as an ordinary, answered and billed turn (review)
+    throw new SDKError('summary must be true or left out. Nothing was sent or billed.', 'TOOL_CALLING_INVALID_REQUEST',
+      { source: 'sdk', field: 'summary', retryable: false });
+  }
+  if (request.summary === true) {
+    // A summary request (contract 3a): the host cannot honour tools or images there, and would refuse them; so does this
+    const refuse = (field: string) => new SDKError(`A summary request takes no ${field}. Nothing was sent or billed.`,
+      'TOOL_CALLING_INVALID_REQUEST', { source: 'sdk', field, retryable: false });
+    if (Array.isArray(request.tools) && request.tools.length > 0) throw refuse('tools');
+    if (request.tools !== undefined && !Array.isArray(request.tools)) throw refuse('tools');
+    if (request.images !== undefined && request.images !== null && !(Array.isArray(request.images) && request.images.length === 0)) throw refuse('images');
+    return { history_compaction: { summary: true }, messages: request.messages, model: opts.model, stream: true };
+  }
   if (request.toolChoice !== undefined && request.toolChoice !== 'auto' && request.toolChoice !== 'none') {
     throw invalid('toolChoice must be "auto" or "none" (contract v1)', 'toolChoice');
   }

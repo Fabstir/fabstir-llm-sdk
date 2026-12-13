@@ -1039,7 +1039,7 @@ describe('review round 4 (0.9.2)', () => {
     }
   });
 
-  it('through the server: an oversize image is a 400 invalid_request_error; more than 10 images is a 400', async () => {
+  it('through the server: an oversize fetched image is a 400 invalid_request_error; more than 10 images drops the oldest (0.10.3 M1)', async () => {
     const server = new OpenAIServer({ pool: makePool(), modelRouter: { getAvailableModels: () => [] }, config: { chainId: 84532, depositAmount: '1' } as any });
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     await server.start(0);
@@ -1048,9 +1048,11 @@ describe('review round 4 (0.9.2)', () => {
     try {
       const post = (body: any) => realFetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       const eleven = Array.from({ length: 11 }, () => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }));
+      // 0.10.3 M1: more than 10 images is no longer refused: the oldest is dropped, and the reply says so
       let r = await post({ model: 'm', messages: [{ role: 'user', content: eleven }] });
-      expect(r.status).toBe(400);
-      expect((await r.json()).error.type).toBe('invalid_request_error');
+      expect(r.status).not.toBe(400);
+      expect(r.headers.get('x-fabstir-images-dropped')).toBe('1');
+      await r.text();
       (globalThis as any).fetch = vi.fn(async () => new Response(streamOf(1).body, { headers: { 'content-length': String(300 * MB) } }));
       r = await post({ model: 'm', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://img.example/big.png' } }] }] });
       expect(r.status).toBe(400);

@@ -110,6 +110,12 @@ const noContact = (m: any) => {
   expect(connectSpy).not.toHaveBeenCalled();
   expect(m.paymentManager.createSessionJob).not.toHaveBeenCalled();
 };
+/** 1.39.51 W1: an explicit search asks a LISTED host whether it searches in region (its /v1/version), and nothing else. */
+const onlyAskedListedHost = (m: any, url: string) => {
+  for (const [called] of fetchSpy.mock.calls) expect(String(called)).toBe(`${url}/v1/version`);
+  expect(connectSpy).not.toHaveBeenCalled();
+  expect(m.paymentManager.createSessionJob).not.toHaveBeenCalled();
+};
 
 describe('SessionManager gates, empty UK list: every path refuses before any contact (acceptance a)', () => {
   test('startSession, explicit host or auto-selected', async () => {
@@ -288,7 +294,10 @@ describe('T6 — web search refused in a region (R12, acceptance e)', () => {
     await expect(m.searchDirect(H1_URL, 'q')).rejects.toMatchObject({ code: 'WEB_SEARCH_REFUSED_IN_REGION' });
     await expect(m.startSession({ chainId: 84532, host: H1, modelId: MODEL, webSearch: { forceEnabled: true } })).rejects.toMatchObject({ code: 'WEB_SEARCH_REFUSED_IN_REGION' });
     await expect(m.registerDelegatedSession({ sessionId: 8n, jobId: 8n, hostUrl: H1_URL, hostAddress: H1, model: MODEL, chainId: 84532, webSearch: { forceEnabled: true } })).rejects.toMatchObject({ code: 'WEB_SEARCH_REFUSED_IN_REGION' });
-    noContact(m);
+    // 1.39.51 W1: a LISTED host is asked whether it searches in region (its /v1/version), and nothing else; no search is sent
+    for (const [url] of fetchSpy.mock.calls) expect(String(url)).toBe(`${H1_URL}/v1/version`);
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(m.paymentManager.createSessionJob).not.toHaveBeenCalled();
   });
 });
 
@@ -385,7 +394,7 @@ test('M73: SessionManager decides search only through its region-aware wrapper (
   const src = readFileSync(new URL('../../src/managers/SessionManager.ts', import.meta.url), 'utf8');
   const calls = src.match(/resolveWebSearch\(/g) ?? [];
   expect(calls).toHaveLength(1);
-  expect(src).toContain('return resolveWebSearch(session.webSearch, prompt, options, this.regionPolicy.region);');
+  expect(src).toContain('return resolveWebSearch(session.webSearch, prompt, options, this.regionPolicy.region, hostSearchesInRegion);');   // 1.39.51 W1
 });
 
 test('HostSelectionService: the region filter applies before the ranking window (a 12th-ranked region host is found)', async () => {
@@ -415,7 +424,7 @@ describe('review round 1 (adversarial M1 M2 m1 m2; plan 8): every region refusal
     await expect(m.sendPromptStreaming(7n, 'hello', undefined, { webSearch: true })).rejects.toMatchObject({ code: 'WEB_SEARCH_REFUSED_IN_REGION' });
     m.sessions.get('7').webSearch = { forceEnabled: true };
     await expect(m.sendPromptStreaming(7n, 'hello')).rejects.toMatchObject({ code: 'WEB_SEARCH_REFUSED_IN_REGION' });
-    noContact(m);
+    onlyAskedListedHost(m, H1_URL);
   });
   test('M1: a region refusal raised inside the prompt path reaches the caller as itself, not WS_PROMPT_ERROR', async () => {
     const m = sm(new RegionPolicy('uk', LISTED));
@@ -455,7 +464,8 @@ describe('review round 1 (adversarial M1 M2 m1 m2; plan 8): every region refusal
     record(m, H1, H1_URL);
     m.refuseIfSettledOnChain = async () => {};
     await expect(m.sendPrompt(7n, 'hello', { webSearch: true })).rejects.toMatchObject({ code: 'WEB_SEARCH_REFUSED_IN_REGION' });
-    expect(fetchSpy).not.toHaveBeenCalled();
+    onlyAskedListedHost(m, H1_URL);   // 1.39.51 W1: the host was asked, and has no in-region search
+    fetchSpy.mockClear();
     await m.sendPrompt(7n, 'hello').catch(() => undefined);
     const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
     expect(body).toMatchObject({ web_search: false, max_searches: 0 });

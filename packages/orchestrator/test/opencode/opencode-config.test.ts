@@ -13,6 +13,8 @@ const FAST = 'TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF:tinyllama-1.1b-chat-v1.0.Q4
 describe('C1 — the current OpenCode shape', () => {
   it('deep set, defaults: base URL on loopback port 3457, default model fabstir/deep, readable name', () => {
     const cfg = JSON.parse(openCodeConfigFromArgs([], { FABSTIR_DEEP_MODEL: DEEP }));
+    // 0.10.4 CS1 O8: the host-summary plugin and compaction keys are checked in opencode-host-summary.test.ts
+    delete cfg.plugins; delete cfg.compaction;
     expect(cfg).toEqual({
       $schema: 'https://opencode.ai/config.json',
       model: 'fabstir/deep',
@@ -141,7 +143,9 @@ describe('C7 — fabstir-orchestrator opencode-config', () => {
   it('prints and returns before any key, SDK or network use; a refusal exits 1', async () => {
     const { runCLI } = await import('../../src/cli/orchestrate');
     const env = process.env;
-    process.env = { FABSTIR_DEEP_MODEL: DEEP } as any; // no FABSTIR_PRIVATE_KEY / FABSTIR_PAYER
+    // HOME: a folder of the test's own; the command makes <HOME>/.fabstir for the host-summary plugin's log (0.10.4)
+    const home = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'c7-home-'));
+    process.env = { FABSTIR_DEEP_MODEL: DEEP, HOME: home } as any; // no FABSTIR_PRIVATE_KEY / FABSTIR_PAYER
     const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => {}) as any);
@@ -149,6 +153,7 @@ describe('C7 — fabstir-orchestrator opencode-config', () => {
       await runCLI(['node', 'orchestrate', 'opencode-config', '--port', '23457']);
       const printed = JSON.parse(out.mock.calls.map((c) => c[0]).join(''));
       expect(printed.providers.fabstir.settings.baseURL).toBe('http://127.0.0.1:23457/v1');
+      expect(require('fs').statSync(require('path').join(home, '.fabstir')).isDirectory()).toBe(true);   // made by the command
       expect(exit).not.toHaveBeenCalled();
       process.env = {} as any;
       await runCLI(['node', 'orchestrate', 'opencode-config']);

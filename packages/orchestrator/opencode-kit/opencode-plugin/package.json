@@ -1,0 +1,14 @@
+{
+  "name": "@fabstir/opencode-host-summary",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenCode plugin: a compaction's summary written by the Platformless AI host (plan CS1, D2).",
+  "type": "module",
+  "files": ["index.mjs"],
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

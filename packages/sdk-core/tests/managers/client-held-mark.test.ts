@@ -32,8 +32,8 @@ function manager() {
   ws.sendWithoutResponse = vi.fn(async (m: any) => {
     ws.frames.push(m);
     if (m.type === 'encrypted_message') {
-      setTimeout(() => ws.emit({ type: 'encrypted_chunk', session_id: '1433', id: m.id, payload: { ciphertextHex: 'c', nonceHex: 'n', aadHex: 'a' } }), 0);
-      setTimeout(() => ws.emit({ type: 'stream_end', id: m.id, tokens_used: 1 }), 2);
+      // In order: the end is scheduled only after the chunk was emitted (timers of different delays are not ordered)
+      setTimeout(() => { ws.emit({ type: 'encrypted_chunk', session_id: '1433', id: m.id, payload: { ciphertextHex: 'c', nonceHex: 'n', aadHex: 'a' } }); setTimeout(() => ws.emit({ type: 'stream_end', id: m.id, tokens_used: 1 }), 1); }, 0);
     }
   });
   mgr.wsClient = ws; mgr.wsSessionId = '1433'; mgr.sessionKey = KEY;

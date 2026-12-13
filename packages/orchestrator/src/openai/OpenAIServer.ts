@@ -1,6 +1,8 @@
 // OpenAI-compatible HTTP surface — a sibling express app that owns its own
 // SessionPool + ModelRouter directly (NOT via OrchestratorManager.initialize(),
 // which forces a planning model + maxConcurrentSessions≥2 a chat daemon needn't).
+import { ConversationSummaryHandler } from './conversation-summary';
+import { ModelQueue } from './model-queue';
 import express from 'express';
 import type { Express, Request, Response } from 'express';
 import type { Server } from 'http';
@@ -26,14 +28,21 @@ export class OpenAIServer {
   private readonly chat: ChatCompletionsHandler;
   private readonly images: ImagesHandler;
   private readonly responses: ResponsesHandler;
+  private readonly summary: ConversationSummaryHandler;
   private server: Server | null = null;
 
   constructor(private readonly deps: OpenAIServerDeps) {
-    this.chat = new ChatCompletionsHandler({ pool: deps.pool, config: deps.config });
+    // One model queue for chat completions and conversation summaries: both run on the model's pooled session (0.10.4 CS1)
+    const queue = new ModelQueue();
+    this.chat = new ChatCompletionsHandler({ pool: deps.pool, config: deps.config, queue });
+    this.summary = new ConversationSummaryHandler({ pool: deps.pool, config: deps.config, queue });
     this.images = new ImagesHandler({ pool: deps.pool, config: deps.config });
     this.responses = new ResponsesHandler({ pool: deps.pool, config: deps.config });
     this.app = express();
-    this.app.use(express.json({ limit: '10mb' }));
+    // Room for an agent's resent conversation with more images than are kept: up to 64 MB of body (about 48 MB of inline
+    // images decoded) reaches dropOldestImages, which keeps the newest 10 within 20 MB (0.10.3 M1; 10 MB refused them 413
+    // before that ran). A larger body is refused 413. The daemon binds loopback by default.
+    this.app.use(express.json({ limit: '64mb' }));
     this.registerRoutes();
   }
 
@@ -43,6 +52,8 @@ export class OpenAIServer {
     this.app.post('/v1/chat/completions', ...gated, answered('chat.completions', (req, res) => this.chat.handle(req, res)));
     this.app.post('/v1/images/generations', ...gated, answered('images', (req, res) => this.images.handle(req, res)));
     this.app.post('/v1/responses', ...gated, answered('responses', (req, res) => this.responses.handle(req, res)));
+    // OpenCode's Compact session written by the host (0.10.4 CS1): behind the same gate
+    this.app.post('/v1/conversation/summary', ...gated, answered('conversation.summary', (req, res) => this.summary.handle(req, res)));
     this.app.get('/v1/models', answered('models', (req, res) => this.handleModels(req, res)));
     // A body that is not JSON (or too large) answers OpenAI-shaped, never express's HTML page with a stack (0.9.2).
     this.app.use((err: any, req: any, res: any, next: (e?: any) => void) => {

@@ -29,6 +29,21 @@ export async function readToolCallingSupport(httpUrl: string): Promise<{ support
   return { support: value === true ? 'supported' : value === false ? 'unsupported' : 'unknown', answered: true };
 }
 
+/** A summary request refused here (1.39.53 CS1 S2): the host has not said capabilities.conversationSummary true. */
+export const CONVERSATION_SUMMARY_UNAVAILABLE = 'CONVERSATION_SUMMARY_UNAVAILABLE';
+
+/**
+ * Whether the host writes a summary on request (contract v1.2 section 2, node 8.79.0): `capabilities.conversationSummary`
+ * true → 'supported'; false → 'unsupported'; anything else, or no answer → 'unknown', which a caller must treat as NO:
+ * a node before 8.71.0 would answer the payload's text as a prompt and bill it.
+ */
+export async function readConversationSummarySupport(httpUrl: string): Promise<{ support: ToolCallingSupport; answered: boolean }> {
+  const read = await readHostCapabilities(httpUrl);
+  if (!read.answered) return { support: 'unknown', answered: false };
+  const value = read.capabilities?.conversationSummary;
+  return { support: value === true ? 'supported' : value === false ? 'unsupported' : 'unknown', answered: true };
+}
+
 /** The host's tool-calling refusals as their own typed errors, from any form the SDK receives them in (else undefined). */
 export function toolCallingRefusal(error: any): SDKError | undefined {
   if (TOOL_CALLING_CODES.has(error?.code) && error instanceof SDKError) return error;

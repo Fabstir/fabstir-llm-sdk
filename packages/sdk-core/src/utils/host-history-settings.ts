@@ -17,6 +17,18 @@ export interface HostHistorySettings {
   sessionContextReuse: HostSetting;
   /** The host summarises the part of a long chat that leaves the model's window (TokenUsageInfo.historyMessagesSummarised). */
   sessionHistoryCompaction: HostSetting;
+  /** The host keeps attached documents in the model's input when their messages are summarised (node 8.78.0
+   *  capabilities.sessionHistoryKeptDocuments; 1.39.52 A2). Whether a turn kept them: TokenUsageInfo.historyDocumentsKept. */
+  sessionHistoryKeptDocuments: HostSetting;
+  /** As above, for the images the host holds (node 8.78.0 capabilities.sessionHistoryKeptImages). */
+  sessionHistoryKeptImages: HostSetting;
+  /** The host writes a summary of a conversation on request (node 8.79.0 capabilities.conversationSummary; 1.39.53 CS1):
+   *  sendMessagesStreaming(..., { messages, summary: true }). */
+  conversationSummary: HostSetting;
+  /** The host reports how many tokens it will still serve on a session's deposit (node 8.80.0
+   *  capabilities.sessionDepositLeft; 1.39.53 CL1): TokenUsageInfo / SessionInitInfo.depositTokensLeft. Read from the
+   *  capability only, never from the static feature name every 8.80.0 node lists. */
+  sessionDepositLeft: HostSetting;
 }
 
 const VERSION_TIMEOUT_MS = 3000;
@@ -31,5 +43,12 @@ export async function readHostHistorySettings(httpUrl: string): Promise<HostHist
   } catch {
     capabilities = undefined;
   }
-  return { sessionContextReuse: setting(capabilities?.sessionContextReuse), sessionHistoryCompaction: setting(capabilities?.sessionHistoryCompaction) };
+  return {
+    sessionContextReuse: setting(capabilities?.sessionContextReuse),
+    sessionHistoryCompaction: setting(capabilities?.sessionHistoryCompaction),
+    sessionHistoryKeptDocuments: setting(capabilities?.sessionHistoryKeptDocuments),
+    sessionHistoryKeptImages: setting(capabilities?.sessionHistoryKeptImages),
+    conversationSummary: setting(capabilities?.conversationSummary),
+    sessionDepositLeft: setting(capabilities?.sessionDepositLeft),
+  };
 }

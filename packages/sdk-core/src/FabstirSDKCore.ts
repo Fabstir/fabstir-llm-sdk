@@ -615,6 +615,14 @@ export class FabstirSDKCore extends EventEmitter {
     });
   }
 
+  /**
+   * The account a host's access rule is compared with (1.39.52 P2): the session's on-chain depositor, as the host
+   * compares it (node 8.76.0). That is the payer in delegate-pays mode (either form), else the signed-in account.
+   */
+  getAccessAccount(): string | undefined {
+    return this.delegatePayer ?? this.userAddress;
+  }
+
   /** The payer (owner) recorded in delegate-pays mode, or undefined otherwise. */
   getDelegatePayer(): string | undefined {
     return this.delegatePayer;
@@ -1333,6 +1341,7 @@ export class FabstirSDKCore extends EventEmitter {
   private wireSessionManagerPolicy(sm: SessionManager): void {
     if (this.config.confidentialHosts) sm.setConfidentialHosts(this.config.confidentialHosts);
     sm.setRegionPolicy(this.regionPolicy());   // the storage region's host gate (1.39.27)
+    sm.setAccessAccount(() => this.getAccessAccount());   // AUTO selection follows a host's own access rule (1.39.51)
     sm.setSessionJobReader((chainId: number) => {
       if (chainId !== this.currentChainId) {
         throw new SDKError(`Session is on chain ${chainId}; this SDK is on ${this.currentChainId}`, 'CHAIN_MISMATCH', { chainId });
@@ -2223,6 +2232,7 @@ export class FabstirSDKCore extends EventEmitter {
       this.readProvider
     );
     hostManager.setRegionPolicy(this.regionPolicy());   // its host probes follow the region (1.39.27)
+    hostManager.setAccessAccount(() => this.getAccessAccount());   // discovery leaves out hosts private to others (1.39.51 P1)
     this.hostManager = hostManager;
     await (this.hostManager as any).initialize();
   }

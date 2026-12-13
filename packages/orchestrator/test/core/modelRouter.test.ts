@@ -24,6 +24,9 @@ function createMockSDK(hostCount = 2) {
   };
   return {
     getModelManager: vi.fn().mockReturnValue(modelManager),
+    // 0.10.3 P3: read when a model has no host, to say whether private hosts are why
+    getHostManager: vi.fn().mockReturnValue({ findHostsForModel: vi.fn().mockResolvedValue([]) }),
+    getAccessAccount: vi.fn().mockReturnValue(undefined),
     _modelManager: modelManager,
   };
 }

@@ -57,10 +57,11 @@ export class ImagesHandler {
     } catch (err: any) {
       // Before 0.9.2 this escaped the handler and the request never got an answer.
       logFailure('images', model, err);
-      res.status(500).json({ error: failureBody(err) });
+      res.status(err?.code === 'CAP_EXCEEDED_ALLOWANCE' ? 402 : 500).json({ error: failureBody(err) });   // 402: as the gate (0.10.3 G1)
       return;
     }
     let holding = true; // guards against double-release if a re-acquire throws
+    let retire = false; // the session's deposit cannot pay for images any more (0.10.2 O1)
     try {
       const data: any[] = [];
       for (let i = 0; i < n; i++) {
@@ -90,9 +91,20 @@ export class ImagesHandler {
       if (code === 'PROMPT_BLOCKED') res.status(400).json({ error: { message: said, type: 'invalid_request_error', code: 'content_policy_violation' } });
       else if (code === 'RATE_LIMIT_EXCEEDED') sendOpenAIError(res, 429, 'rate_limit_error', said);
       else if (code === 'DIFFUSION_SERVICE_UNAVAILABLE') sendOpenAIError(res, 503, 'server_error', said);
+      // The deposit guard (node 8.75.0; 0.10.2 O1): a used-up deposit retires the session so a retry gets a new one; one
+      // the host could not read is read again next time, on the same session
+      else if (code === 'DEPOSIT_EXHAUSTED' || code === 'DEPOSIT_CHECK_FAILED') {
+        retire = code === 'DEPOSIT_EXHAUSTED';
+        res.status(503).json({ error: failureBody(err) });
+      }
+      else if (code === 'DEPOSIT_BELOW_MINIMUM') { retire = true; res.status(500).json({ error: failureBody(err) }); }
+      // The host's access rule (node 8.76.0; 0.10.3 H1): every image request on this session would be refused again
+      else if (code === 'HOST_PRIVATE' || code === 'SESSION_WRONG_HOST') { retire = true; res.status(403).json({ error: failureBody(err) }); }
+      // A session the payer's remaining allowance cannot fund: as the gate and the chat route answer it (0.10.3 G1)
+      else if (code === 'CAP_EXCEEDED_ALLOWANCE') res.status(402).json({ error: failureBody(err) });
       else res.status(500).json({ error: failureBody(err) }); // 0.9.2 E2
     } finally {
-      if (holding) await this.deps.pool.release(adapter, session);
+      if (holding) await this.deps.pool.release(adapter, session, ...(retire ? [{ retire: true }] : []));
     }
   }
 }

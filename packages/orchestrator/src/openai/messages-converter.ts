@@ -14,6 +14,8 @@ export interface ToolCallingInputs {
   parallelToolCalls?: unknown;
   /** The client asked for web search: not on this path (contract rule 7: an agent's client searches itself). */
   webSearch?: boolean;
+  /** A summary request (contract 3a; 0.10.4 CS1): the conversation may end with any role. */
+  anyLast?: boolean;
 }
 
 type Text = string | Array<{ type: 'text'; text: string }>;
@@ -76,7 +78,7 @@ export function toToolCallingRequest(input: OpenAIChatMessage[], inputs: ToolCal
   }
   if (messages.length === 0) return { problem: 'the conversation has no user message' };
   const last = messages[messages.length - 1].role;
-  if (last !== 'user' && last !== 'tool') {
+  if (!inputs.anyLast && last !== 'user' && last !== 'tool') {
     return { problem: 'the last message must be a user or tool message: a reply to continue (an assistant message last) is not supported with tool calling' };
   }
   if (system.length) messages.unshift({ role: 'system', content: system.join('\n\n') });

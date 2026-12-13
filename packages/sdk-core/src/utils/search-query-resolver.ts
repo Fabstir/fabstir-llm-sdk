@@ -24,11 +24,21 @@ export function resolveWebSearch(
   config: SearchIntentConfig | undefined,
   prompt: string,
   options?: Pick<PromptOptions, 'images' | 'rawQuery' | 'webSearch'>,
-  region: string = 'global'
+  region: string = 'global',
+  /** The session's host searches through an in-region provider alone (node 8.73.0, capabilities.webSearchInRegion; 1.39.51 W1). */
+  hostSearchesInRegion = false,
 ): { enabled: boolean; maxSearches: number; queries: string[] | null } {
   const c = config ?? {};
   if (region !== 'global') {
-    if (options?.webSearch === true) throw webSearchRefusedInRegion(region, 'PromptOptions.webSearch');
+    if (options?.webSearch === true) {
+      // An explicit ask, on a host whose search stays in the region: allowed (1.39.51 W1). Nothing else turns it on here.
+      if (hostSearchesInRegion) {
+        // As in Global, a message with images is not searched: the model reads the images (1.39.51 review)
+        if (options?.images && options.images.length > 0) return { enabled: false, maxSearches: 0, queries: null };
+        return { enabled: true, maxSearches: c.maxSearches ?? 5, queries: resolveSearchQueries(true, prompt, c.queries, options?.rawQuery) };
+      }
+      throw webSearchRefusedInRegion(region, 'PromptOptions.webSearch');
+    }
     if (c.forceEnabled && options?.webSearch !== false) throw webSearchRefusedInRegion(region, 'webSearch.forceEnabled');
     return { enabled: false, maxSearches: 0, queries: null };
   }

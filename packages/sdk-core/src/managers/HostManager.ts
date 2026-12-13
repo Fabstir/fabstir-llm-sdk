@@ -86,6 +86,23 @@ export interface HostRegistrationWithModels {
   stableTokenAddress?: string;       // Optional USDC address for setModelTokenPricing (auto-resolved from ContractManager if omitted)
 }
 
+/**
+ * Whether a host's own access rule admits `account` (1.39.51 P1; the payment service's rule, which stays the authority):
+ * - no `access` key, or { mode: 'public' }: public;
+ * - { mode: 'private', accounts: [...] }: only those accounts, compared without regard to letter case;
+ * - any other shape: private with nobody listed.
+ * With no account signed in, a private host admits nobody.
+ */
+export function hostAdmits(metadata: { access?: unknown } | undefined, account: string | undefined): boolean {
+  if (typeof metadata !== 'object' || metadata === null || !('access' in metadata)) return true;   // no rule (round 2: never a crash)
+  const access = metadata.access as any;
+  if (typeof access !== 'object' || access === null || Array.isArray(access)) return false;
+  if (access.mode === 'public') return true;
+  if (access.mode !== 'private' || !Array.isArray(access.accounts) || typeof account !== 'string') return false;
+  const me = account.toLowerCase();
+  return access.accounts.some((a: unknown) => typeof a === 'string' && a.toLowerCase() === me);
+}
+
 /** What a host offers when the SDK will not search there (a storage region, 1.39.27). */
 const NO_WEB_SEARCH: WebSearchCapabilities = {
   supportsWebSearch: false, supportsInferenceSearch: false, supportsStreamingSearch: false, supportsWebSocketSearch: false,
@@ -597,6 +614,18 @@ export class HostManager {
   /**
    * Get all hosts supporting a specific model
    */
+  /** The signed-in account, read when discovery runs (1.39.51 P1): the smart account in aa-signer sign-in, else the EOA. */
+  private accessAccount: () => string | undefined = () => undefined;
+  setAccessAccount(account: () => string | undefined): void {
+    this.accessAccount = account;
+  }
+
+  /** The hosts whose own access rule admits the signed-in account (1.39.51 P1), for discovery with inRegion. */
+  private admitted<T extends { metadata?: { access?: unknown } }>(hosts: T[]): T[] {
+    const account = this.accessAccount();
+    return hosts.filter((h) => hostAdmits(h.metadata, account));
+  }
+
   async findHostsForModel(modelId: string, opts: FindHostsOptions = {}): Promise<HostInfo[]> {
     if (!this.initialized || !this.nodeRegistry) {
       throw new SDKError('HostManager not initialized', 'HOST_NOT_INITIALIZED');
@@ -646,7 +675,7 @@ export class HostManager {
 
       // In a storage region, only the hosts a session may use there (1.39.33 A4); Global keeps all. The list is read
       // again here: one that expired during the reads is its own refusal, never "no hosts" (1.39.37).
-      return opts.inRegion ? this.regionPolicy.filterLoaded('discovery', hosts, this.regionTransform) : hosts;
+      return opts.inRegion ? this.admitted(this.regionPolicy.filterLoaded('discovery', hosts, this.regionTransform)) : hosts;
     } catch (error: any) {
       if (REGION_GATE_CODES.has(error?.code)) throw error;
       throw new SDKError(`Failed to find hosts for model: ${error.message}`, 'DISCOVERY_ERROR', error);
@@ -709,7 +738,7 @@ export class HostManager {
       }
       return new Map(modelIds.map((id) => {
         const hosts = byModel.get(id.toLowerCase())!;
-        return [id, opts.inRegion ? this.regionPolicy.filterLoaded('discovery', hosts, this.regionTransform) : hosts];
+        return [id, opts.inRegion ? this.admitted(this.regionPolicy.filterLoaded('discovery', hosts, this.regionTransform)) : hosts];
       }));
     } catch (error: any) {
       if (REGION_GATE_CODES.has(error?.code)) throw error;   // the list expired during the reads (1.39.37)
@@ -740,6 +769,7 @@ export class HostManager {
           costPerToken: Number(info[7] || 0),
           publicKey: parsed.publicKey,
           x402: parsed.x402,
+          ...('access' in parsed ? { access: parsed.access } : {}),   // the host's access rule, as read (1.39.51 P1)
         };
       } else {
         metadata = defaults();

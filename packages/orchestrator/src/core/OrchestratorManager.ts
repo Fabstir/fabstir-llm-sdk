@@ -27,7 +27,7 @@ export class OrchestratorManager {
   constructor(config: OrchestratorConfig) {
     this.config = config;
     this.pool = new SessionPool(config);
-    this.router = new ModelRouter(config.sdk, config.models);
+    this.router = new ModelRouter(config.sdk, config.models, { host: config.host });   // 0.10.3 P3
     this.queue = new TaskQueue();
     this.proofCollector = new ProofCollector();
     if (config.x402?.budget) {

@@ -8,6 +8,7 @@
 import type { ImageGenerationOptions, ImageGenerationResult, ImageGenerationErrorCode } from '../types/image-generation.types';
 import { isValidImageSize, MAX_PROMPT_LENGTH } from '../types/image-generation.types';
 import { ImageGenerationError } from '../errors/image-generation-errors';
+import { SESSION_REFUSAL_CODES } from './host-deposit';
 
 /** Parameters for generateImageWs */
 export interface GenerateImageWsParams {
@@ -42,6 +43,15 @@ export interface GenerateImageWsParams {
  * @param params - Generation parameters including WS client and encryption
  * @returns Promise resolving to ImageGenerationResult
  */
+/** The node's image error code as the SDK types it; a code it does not know is IMAGE_GENERATION_FAILED (1.39.51 I1). */
+const IMAGE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'RATE_LIMIT_EXCEEDED', 'VALIDATION_FAILED', 'PROMPT_BLOCKED', 'DIFFUSION_SERVICE_UNAVAILABLE', 'IMAGE_GENERATION_FAILED',
+  'ENCRYPTION_FAILED', ...SESSION_REFUSAL_CODES,
+]);
+function imageErrorCode(code: unknown): ImageGenerationErrorCode {
+  return typeof code === 'string' && IMAGE_ERROR_CODES.has(code) ? code as ImageGenerationErrorCode : 'IMAGE_GENERATION_FAILED';
+}
+
 export async function generateImageWs(params: GenerateImageWsParams): Promise<ImageGenerationResult> {
   const {
     wsClient,
@@ -173,13 +183,12 @@ export async function generateImageWs(params: GenerateImageWsParams): Promise<Im
             const { type: _type, ...result } = parsed;
             safeResolve(result as ImageGenerationResult);
           } else if (parsed.type === 'image_generation_error') {
-            console.error(`[SDK:imageWs:8b] Image gen error from node: ${parsed.error || parsed.message}`);
-            safeReject(
-              new ImageGenerationError(
-                parsed.error || parsed.message || 'Image generation failed',
-                (parsed.error_code || parsed.code || 'IMAGE_GENERATION_FAILED') as ImageGenerationErrorCode,
-              ),
-            );
+            // The node sends error: { code, message }; older forms put the text in error and the code beside it (1.39.51 I1)
+            const detail = typeof parsed.error === 'object' && parsed.error !== null ? parsed.error : undefined;
+            const message = detail?.message ?? (typeof parsed.error === 'string' ? parsed.error : undefined) ?? parsed.message ?? 'Image generation failed';
+            const code = imageErrorCode(detail?.code ?? parsed.error_code ?? parsed.code);
+            console.error(`[SDK:imageWs:8b] Image gen error from node: ${code}: ${message}`);
+            safeReject(new ImageGenerationError(String(message), code));
           } else {
             console.warn(`[SDK:imageWs:8c] Unexpected decrypted type: ${parsed.type} (ignoring)`);
           }
@@ -196,10 +205,11 @@ export async function generateImageWs(params: GenerateImageWsParams): Promise<Im
         }
       } else if (data.type === 'error') {
         console.error(`[SDK:imageWs:7b] Node error: ${data.message}`);
+        // A deposit refusal (node 8.75.0) keeps its own code; any other plain error stays IMAGE_GENERATION_FAILED (1.39.51 I1)
         safeReject(
           new ImageGenerationError(
             data.message || 'Image generation failed',
-            'IMAGE_GENERATION_FAILED',
+            SESSION_REFUSAL_CODES.has(data.code) ? data.code : 'IMAGE_GENERATION_FAILED',
           ),
         );
       }

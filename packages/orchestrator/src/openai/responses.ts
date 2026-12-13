@@ -114,6 +114,7 @@ export class ResponsesHandler {
     const tap = tapTokens(this.deps.config.traceDir, onToken);
     let finished = false;
     let refused = false; // the host refused before running anything: the session is as it was (0.9.5 O2)
+    let spent = false;   // the reply used up the session's deposit (0.10.2 O1)
     try {
       // A host that does tool calling takes the conversation as contract messages (0.10.0 O7), as on the chat route
       if (plan && (await adapter.toolCallingSupport(session.sessionId)) === 'supported') {
@@ -123,9 +124,10 @@ export class ResponsesHandler {
         if (sampling?.temperature !== undefined) mopts.temperature = sampling.temperature;
         if (sampling?.maxTokens !== undefined) mopts.maxTokens = sampling.maxTokens;
         if (signal) mopts.signal = signal;
-        const { turn, tokensUsed, finishReason } = await adapter.sendMessages(session.sessionId, plan.request, { onDelta: plan.onDelta }, mopts);
+        const { turn, tokensUsed, finishReason, depositExhausted } = await adapter.sendMessages(session.sessionId, plan.request, { onDelta: plan.onDelta }, mopts);
         writeTrace(this.deps.config.traceDir, turn.rawText);
         finished = !turn.cancelled;
+        spent = depositExhausted === true;   // the deposit ran out in this reply: no more turns on the session (0.10.2 O1)
         if (turn.message && !turn.message.deltas_match) {
           console.error(`[fabstir-openai] responses: the host's streamed text and its final message differ (deltas_match false) jobId=${session.jobId}`);
         }
@@ -136,16 +138,18 @@ export class ResponsesHandler {
       const result = await adapter.sendPrompt(session.sessionId, prompt, undefined, tap.onToken, Object.keys(promptOpts).length > 0 ? promptOpts : undefined);
       writeTrace(this.deps.config.traceDir, result.response);
       finished = true;
+      spent = result.depositExhausted === true;
       return result;
     } catch (err) {
       if (tap.seen()) writeTrace(this.deps.config.traceDir, tap.seen());
-      refused = hostRefusal(err) !== undefined;
+      const answer = hostRefusal(err);
+      refused = answer !== undefined && !answer.retire;   // a refusal that ran nothing keeps the session; a used-up deposit does not (0.10.2 O1)
       throw err;
     } finally {
       // A session whose prompt was cancelled or failed may still receive that prompt's frames: never reuse it. A host
       // refusal ran nothing, and its late stream_end names its own request id, which the next prompt ignores (sdk-core
       // 1.39.47 R1): the session is kept (0.9.5 O2).
-      await this.deps.pool.release(adapter, session, { retire: (!finished && !refused) || signal?.aborted === true });
+      await this.deps.pool.release(adapter, session, { retire: (!finished && !refused) || spent || signal?.aborted === true });
     }
   }
 

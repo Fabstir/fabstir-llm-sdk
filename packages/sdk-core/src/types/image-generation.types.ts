@@ -30,7 +30,14 @@ export type ImageGenerationErrorCode =
   | 'PROMPT_BLOCKED'
   | 'DIFFUSION_SERVICE_UNAVAILABLE'
   | 'IMAGE_GENERATION_FAILED'
-  | 'ENCRYPTION_FAILED';
+  | 'ENCRYPTION_FAILED'
+  // The host's deposit guard (node 8.75.0; 1.39.51): the session's deposit cannot pay for the picture
+  | 'DEPOSIT_EXHAUSTED'
+  | 'DEPOSIT_CHECK_FAILED'
+  | 'DEPOSIT_BELOW_MINIMUM'
+  // The host's own access rule (node 8.76.0; 1.39.52 I2): not retryable on that host
+  | 'HOST_PRIVATE'
+  | 'SESSION_WRONG_HOST';
 
 // ============= Options =============
 

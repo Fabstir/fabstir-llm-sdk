@@ -182,6 +182,52 @@ What the daemon does for an agent (0.9.0 / 0.9.1):
   - Hosts that do tool calling are not affected: their requests are held by the client by contract.
   - **Fixed in 0.10.1** on hosts with node 8.72.0 or later (marker `client-held-conversation-mark`): every old-path
     prompt is marked as a conversation the daemon holds. Older hosts ignore the mark and still behave as above.
+- **A session's deposit (0.10.2, node 8.75.0).**
+  - A pooled session whose deposit is used up takes no more turns. A refusal `DEPOSIT_EXHAUSTED` answers `503` and
+    retires the session, so the client's retry opens a new one. A reply cut by the deposit (`finish_reason:
+    "length"`) also retires its session after the turn.
+  - `DEPOSIT_CHECK_FAILED` (the host could not read the deposit) answers `503` and keeps the session.
+  - `DEPOSIT_BELOW_MINIMUM` (the daemon's configured deposit is too small for a first charge) answers `500`: raise the
+    deposit.
+- **OpenCode's Compact session written by the host (0.10.4, node 8.79.0).**
+  - `POST /v1/conversation/summary`, body `{ model, messages }` (OpenAI chat messages, no tools, not streamed). The
+    host summarises the conversation with its own summariser. The route is behind the same gate and waits in the same
+    queue as chat completions of that model.
+    - `200 { summary, finish_reason, usage: { prompt_tokens, completion_tokens } }`, only for a whole summary, with the
+      host's own figures.
+    - `501 conversation_summary_unavailable` when the host does not offer it: never the prompt path.
+    - Otherwise the host's refusals as on chat (`400 context_length_exceeded` for a conversation too long to
+      summarise), `503` for a reply cut by the deposit, else `502`.
+    - Nothing of the conversation or the summary is written to the trace or any log. Each request leaves one line
+      with counts only (`conversation.summary model=… messages=… status=… prompt_tokens=… completion_tokens=… ms=…`).
+  - `opencode-config` now writes two keys:
+    - `plugins`: the host-summary plugin, declared by its folder inside the installed orchestrator. It logs to
+      `~/.fabstir/opencode-host-summary.log`, counts only.
+    - `compaction: { background: false }`. Turning background compaction back on costs summaries that may be thrown
+      away: each is a billed turn, and it pushes the conversation you are in out of the host's kept context.
+  - `--no-host-summary` writes neither key, and neither does `--opencode-v1` (OpenCode 1.x has another plugin
+    system).
+  - **After an upgrade, run `opencode-config` again**: the plugin's folder moves with the installed package.
+  - On any failure the plugin leaves OpenCode to compact as before: a host without it, an older daemon (404), a time
+    limit, or a sandbox that does not allow the route.
+  - OpenShell: the route is opt-in. Use `openshell-profile --summary`; the default profile is unchanged.
+- **Private hosts and the allowance (0.10.3, node 8.76.0).**
+  - The account a host's access rule is compared with is the session's depositor: the payer in delegate mode, not
+    the daemon's own key.
+  - With `FABSTIR_HOST` set, start-up checks that host itself: it is registered and active, it serves the configured
+    models, and its rule admits the payer. A private host that does not list the payer stops the daemon with a message
+    naming the host and the account.
+  - `HOST_PRIVATE` and `SESSION_WRONG_HOST` answer `403 permission_error` and retire the session. sdk-core ends it.
+    Only the payer or the host can complete it on chain, so its deposit stays locked until the payer completes it.
+  - The gate: once the payer's allowance is 0, a request that a live session of its model can serve still goes
+    through. The allowance is spent when a session opens. A request that needs a new session the allowance cannot
+    fund answers `402 authorization_required`, on every route.
+  - Fixed: the pool counted open sessions' deposits twice against the allowance, so it refused a second session the
+    allowance could fund.
+- **Too many images (0.10.3).** A chat request with more than 10 images, or more than 20 MB of inline (`data:`)
+    images, keeps the newest that fit and drops the oldest instead of answering 400. Each dropped image is replaced by
+    a short text note, and the reply says how many in the `x-fabstir-images-dropped` header. A downloaded image is
+    sized only when fetched, so the 20 MB check still answers 400 for those. A request body over 64 MB is refused 413.
 - **Host refusals (0.9.5).** Some refusals mean the host ran nothing and billed nothing, and they are answered as
   client errors instead of 500, which clients would retry:
   - `TOOL_CALLING_UNAVAILABLE` answers `400 invalid_request_error`. It comes from a host whose model does not take

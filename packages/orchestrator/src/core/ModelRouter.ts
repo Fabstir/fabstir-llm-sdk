@@ -1,14 +1,18 @@
 import type { FabstirSDKCore } from '@fabstir/sdk-core';
+import { hostAdmits } from '@fabstir/sdk-core';
 import type { OrchestratorTask, ModelAssignment } from '../types';
 
 export class ModelRouter {
   private readonly sdk: FabstirSDKCore;
   private readonly models: { fast?: string; deep?: string };
+  /** FABSTIR_HOST: the one host the daemon uses (0.10.3 P3). */
+  private readonly host?: string;
   private availableModels: string[] = [];
 
-  constructor(sdk: FabstirSDKCore, models: { fast?: string; deep?: string }) {
+  constructor(sdk: FabstirSDKCore, models: { fast?: string; deep?: string }, opts: { host?: string } = {}) {
     this.sdk = sdk;
     this.models = models;
+    this.host = opts.host;
   }
 
   async initialize(): Promise<void> {
@@ -21,8 +25,43 @@ export class ModelRouter {
       modelsWithHosts.filter((m: any) => m.hostCount > 0).map(toStr),
     );
 
+    // The account a host's access rule is compared with: the session's depositor (the payer under a delegate; 0.10.3 P3).
+    // Read only when a host must be looked at: a pinned host, or a model left with none.
+    const account = (): string | undefined => (this.sdk as any).getAccessAccount();
+    const hostManager = (): any => (this.sdk as any).getHostManager();
+    const idOf = new Map(modelsWithHosts.map((m: any) => [toStr(m), m.model.modelId] as [string, string]));
+
+    if (this.host) {
+      // A pinned host is checked itself: the filtered list (discovery's view) does not decide for a host the settings name
+      const info = await hostManager().getHostInfo(this.host);
+      // The registry answers an unknown address with isRegistered false rather than an error (review round 1)
+      // getHostStatus also answers isRegistered false when the registry read itself failed (an RPC error), so say both
+      if (info.isRegistered !== true) throw new Error(`Host ${this.host} (FABSTIR_HOST) is not registered in the NodeRegistry, or the registry could not be read (check the RPC)`);
+      if (info.isActive !== true) throw new Error(`Host ${this.host} (FABSTIR_HOST) is registered but not active`);
+      for (const [role, model] of Object.entries(this.models)) {
+        if (!model) continue;
+        const modelId = idOf.get(model);
+        if (!modelId) throw new Error(`Configured ${role} model "${model}" is not an approved model`);
+        if (!(info.supportedModels ?? []).includes(modelId)) {
+          throw new Error(`Host ${this.host} (FABSTIR_HOST) does not serve the configured ${role} model "${model}"`);
+        }
+      }
+      if (!hostAdmits(info.metadata, account())) {
+        throw new Error(`Host ${this.host} (FABSTIR_HOST) is private and does not admit account ${account() ?? '(none)'}, `
+          + 'the account that funds its sessions (the payer under a delegate)');
+      }
+      return;
+    }
+
     for (const [role, model] of Object.entries(this.models)) {
       if (model && !availableSet.has(model)) {
+        const modelId = idOf.get(model);
+        const all: any[] = modelId ? await hostManager().findHostsForModel(modelId) : [];
+        const closed = all.filter((h) => !hostAdmits(h.metadata, account()));
+        if (closed.length > 0) {
+          throw new Error(`Configured ${role} model "${model}" has no available hosts: ${closed.length} host(s) serving it `
+            + `are private and do not admit account ${account() ?? '(none)'}, the account that funds its sessions`);
+        }
         throw new Error(`Configured ${role} model "${model}" has no available hosts`);
       }
     }

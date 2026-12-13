@@ -44,7 +44,7 @@ export class SessionAdapter {
     systemPrompt?: string,
     onToken?: (token: string) => void,
     options?: PromptOptions,
-  ): Promise<{ response: string; tokensUsed: number; finishReason?: string }> {
+  ): Promise<{ response: string; tokensUsed: number; finishReason?: string; depositExhausted?: boolean }> {
     const sessionManager = this.sdk.getSessionManager();
     const combinedPrompt = systemPrompt
       ? `System: ${systemPrompt}\n\n${prompt}`
@@ -53,6 +53,7 @@ export class SessionAdapter {
     let tokensUsed = 0;
     // The node's stream_end reason ('stop' | 'length' | 'cancelled'); undefined when the node did not say (0.9.0 F3a).
     let finishReason: string | undefined;
+    let depositExhausted: boolean | undefined;   // node 8.75.0: the reply was cut because the deposit is used up (0.10.2)
     const enrichedOptions: PromptOptions = {
       // The orchestrator generates images only through generateImage: a prompt starting "Render …" or "Draw …" is a
       // prompt, never an image job, unless the caller asks (sdk-core 1.39.41; 0.9.3).
@@ -61,9 +62,10 @@ export class SessionAdapter {
       // nothing (sdk-core 1.39.50, node 8.72.0; 0.10.1). Without it a one-message request met the session's earlier ones.
       clientHeldConversation: true,
       ...options,
-      onTokenUsage: (usage: { totalTokens: number; finishReason?: string }) => {
+      onTokenUsage: (usage: { totalTokens: number; finishReason?: string; depositExhausted?: boolean }) => {
         tokensUsed = usage.totalTokens;
         finishReason = usage.finishReason;
+        depositExhausted = usage.depositExhausted;
         options?.onTokenUsage?.(usage);
       },
     };
@@ -79,12 +81,17 @@ export class SessionAdapter {
       tokensUsed = Math.ceil(response.length / 4);
     }
 
-    return { response, tokensUsed, finishReason };
+    return { response, tokensUsed, finishReason, depositExhausted };
   }
 
   /** Whether the session's host does tool calling (wire contract v1): read once per session by sdk-core. */
   async toolCallingSupport(sessionId: bigint): Promise<ToolCallingSupport> {
     return this.sdk.getSessionManager().getToolCallingSupport(sessionId);
+  }
+
+  /** Whether the session's host writes a summary on request (node 8.79.0; 0.10.4 CS1): read once per session by sdk-core. */
+  async conversationSummarySupport(sessionId: bigint): Promise<ToolCallingSupport> {
+    return (this.sdk.getSessionManager() as any).getConversationSummarySupport(sessionId);
   }
 
   /**
@@ -96,19 +103,21 @@ export class SessionAdapter {
     request: ToolCallingRequest,
     handlers: ToolCallingHandlers,
     options?: PromptOptions,
-  ): Promise<{ turn: ToolCallingTurn; tokensUsed: number; finishReason?: string }> {
+  ): Promise<{ turn: ToolCallingTurn; tokensUsed: number; finishReason?: string; depositExhausted?: boolean }> {
     let tokensUsed = 0;
     let finishReason: string | undefined;
+    let depositExhausted: boolean | undefined;
     const turn = await this.sdk.getSessionManager().sendMessagesStreaming(sessionId, request, handlers, {
       ...options,
-      onTokenUsage: (usage: { totalTokens: number; finishReason?: string }) => {
+      onTokenUsage: (usage: { totalTokens: number; finishReason?: string; depositExhausted?: boolean }) => {
         tokensUsed = usage.totalTokens;
         finishReason = usage.finishReason;
+        depositExhausted = usage.depositExhausted;
         options?.onTokenUsage?.(usage);
       },
     } as any);
     if (tokensUsed === 0) tokensUsed = Math.ceil(turn.rawText.length / 4);
-    return { turn, tokensUsed, finishReason: finishReason ?? turn.finishReason };
+    return { turn, tokensUsed, finishReason: finishReason ?? turn.finishReason, depositExhausted };
   }
 
   async endSession(sessionId: bigint): Promise<void> {

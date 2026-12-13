@@ -511,6 +511,11 @@ export class JobMarketplaceWrapper {
     return tx;
   }
 
+  /** The address that signs this wrapper's transactions (1.39.52 H2: is it the session's depositor?). */
+  async signerAddress(): Promise<string> {
+    return this.signer.getAddress();
+  }
+
   /** Reclaim a reserved deposit after proof timeout: triggerSessionTimeout(uint256 jobId). */
   async triggerSessionTimeout(jobId: number): Promise<any> {
     await this.verifyChain();

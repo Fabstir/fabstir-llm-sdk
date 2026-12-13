@@ -86,3 +86,42 @@ describe('SessionPool spend cap defense-in-depth (3.3)', () => {
     await pool.destroy();
   });
 });
+
+describe('0.10.3 G1: the live allowance already excludes the open sessions\' deposits', () => {
+  beforeEach(() => { vi.clearAllMocks(); createdSDKs.length = 0; });
+
+  it('allowance 1.5, one 0.75 session open (remaining 0.75 on chain): a second 0.75 session opens', async () => {
+    const { config, getDelegateAuthorization } = cfg(toBase(1.5));
+    const pool = new SessionPool(config);
+    await pool.acquire('m', dep('0.75'));
+    getDelegateAuthorization.mockResolvedValue({ authorized: true, remaining: toBase(0.75) });   // the marketplace drew the first deposit
+    await expect(pool.acquire('n', dep('0.75'))).resolves.toBeTruthy();
+    await pool.destroy();
+  });
+
+  it('remaining below the new deposit: still refused before any session call', async () => {
+    const { config, getDelegateAuthorization } = cfg(toBase(0.75));
+    const pool = new SessionPool(config);
+    await pool.acquire('m', dep('0.75'));
+    getDelegateAuthorization.mockResolvedValue({ authorized: true, remaining: 0n });
+    const before = createdSDKs.length;
+    await expect(pool.acquire('n', dep('0.75'))).rejects.toMatchObject({ code: 'CAP_EXCEEDED_ALLOWANCE' });
+    expect(createdSDKs.length).toBe(before);
+    await pool.destroy();
+  });
+
+  it('hasSessionFor: a cached or an active session of that model', async () => {
+    const { config } = cfg(toBase(10));
+    const pool = new SessionPool(config);
+    expect(pool.hasSessionFor('m')).toBe(false);
+    const a = await pool.acquire('m', dep('1'));
+    expect(pool.hasSessionFor('m')).toBe(true);    // active
+    await pool.release(a.adapter, a.session);
+    expect(pool.hasSessionFor('m')).toBe(true);    // cached
+    expect(pool.hasSessionFor('other')).toBe(false);
+    const b = await pool.acquire('m', dep('1'));
+    await pool.release(b.adapter, b.session, { retire: true });
+    expect(pool.hasSessionFor('m')).toBe(false);   // retired
+    await pool.destroy();
+  });
+});
