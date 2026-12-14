@@ -225,4 +225,7 @@ export const SDK_CAPABILITIES = Object.freeze({
   conversationSummary: true,
   /** TokenUsageInfo / SessionInitInfo.depositTokensLeft and HostHistorySettings.sessionDepositLeft (node 8.80.0; 1.39.53). */
   depositTokensLeft: true,
+  /** sessionManager.joinSession (rejoin without a prompt), SessionInitInfo.settled, HostHistorySettings.sessionCloseGraceSecs
+   *  (node 8.81.0 reload grace; 1.39.54). The session init no longer names a vector database (1.39.54). */
+  reloadGrace: true,
 } as const);

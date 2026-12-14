@@ -29,10 +29,17 @@ export interface HostHistorySettings {
    *  capabilities.sessionDepositLeft; 1.39.53 CL1): TokenUsageInfo / SessionInitInfo.depositTokensLeft. Read from the
    *  capability only, never from the static feature name every 8.80.0 node lists. */
   sessionDepositLeft: HostSetting;
+  /** How long the host holds a card chat after its last connection closed without leaving on purpose (node 8.81.0
+   *  capabilities.sessionCloseGraceSecs; 1.39.54 RG1): whole seconds, 0..3600 (0 = no grace). undefined = unknown (an older
+   *  host, or a value it would not send). Never read from the feature names. */
+  sessionCloseGraceSecs?: number;
 }
 
 const VERSION_TIMEOUT_MS = 3000;
 const setting = (value: unknown): HostSetting => (value === true ? 'on' : value === false ? 'off' : 'unknown');
+
+const graceSecs = (v: unknown): { sessionCloseGraceSecs?: number } =>
+  (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 3600 ? { sessionCloseGraceSecs: v as number } : {});
 
 /** One GET `<httpUrl>/v1/version` (3 s). */
 export async function readHostHistorySettings(httpUrl: string): Promise<HostHistorySettings> {
@@ -50,5 +57,6 @@ export async function readHostHistorySettings(httpUrl: string): Promise<HostHist
     sessionHistoryKeptImages: setting(capabilities?.sessionHistoryKeptImages),
     conversationSummary: setting(capabilities?.conversationSummary),
     sessionDepositLeft: setting(capabilities?.sessionDepositLeft),
+    ...graceSecs(capabilities?.sessionCloseGraceSecs),
   };
 }

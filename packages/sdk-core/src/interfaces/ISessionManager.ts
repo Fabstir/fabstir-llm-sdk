@@ -63,6 +63,9 @@ export interface ISessionManager {
   /** Whether the session's host writes a summary on request (node 8.79.0; 1.39.53 CS1). */
   getConversationSummarySupport(sessionId: bigint): Promise<'supported' | 'unsupported' | 'unknown'>;
 
+  /** Rejoin a session without a prompt: its usual encrypted init, the acknowledgement's fields (node 8.81.0; 1.39.54). */
+  joinSession(sessionId: bigint | string): Promise<SessionInitInfo>;
+
   /** Whether the session's host does tool calling (read once per session; 'unknown' means no). */
   getToolCallingSupport(sessionId: bigint): Promise<ToolCallingSupport>;
   

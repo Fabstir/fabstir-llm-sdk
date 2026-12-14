@@ -3995,6 +3995,29 @@ Sending images (`sessionManager.sendPromptStreaming(id, prompt, onToken, { image
   `SDK_CAPABILITIES.imageInputSupport`; `SDK_CAPABILITIES.nativeImageInput` (1.39.46: `IMAGE_INPUT_BUSY`,
   `imageTokens`, `imagesCarried`).
 
+A reloaded card chat keeps its session (1.39.54, node 8.81.0, marker `session-close-grace`):
+- A host that holds card chats keeps one for `sessionCloseGraceSecs` (900 s by default) after its last connection
+  closed WITHOUT leaving on purpose: a page reload or a lost connection. Ending a session (`endSession`) or moving the
+  SDK to another session closes with code 1000, a leave on purpose, and settles it at once, as before.
+- `await sessionManager.joinSession(sessionId)` rejoins without a prompt. It sends the session's usual encrypted init,
+  its `lora` included, and returns the acknowledgement's fields (`SessionInitInfo`). Nothing is billed.
+  - After a reload: adopt the session again with `registerExternalSession` (with its `lora` if it had one), then call
+    `joinSession` once the vault is open.
+  - A connection that already holds the session's key sends nothing; the last acknowledgement is returned.
+  - Refused before contact: `SESSION_NOT_FOUND`, `SESSION_NOT_ACTIVE`, `SESSION_JOIN_NEEDS_ENCRYPTION` (a plaintext
+    session).
+  - `SESSION_AUTH_DENIED` may be a chain read that failed just then: try once more. No connection at all may be a
+    network fault: the session may still be in its grace.
+- `SessionInitInfo.settled: true`, on any encrypted init, means the host has settled the session or begun to.
+  - `depositTokensLeft` is then left out.
+  - The session is ended here: later prompts are refused `SESSION_NOT_ACTIVE`, and `onSessionSettled` fires once
+    with reason `settled_at_init`.
+  - A prompt whose own init comes back settled is refused before it is sent. Offer a new session.
+- `HostHistorySettings.sessionCloseGraceSecs`: whole seconds, 0..3600 (0 = no grace), or undefined when unknown.
+- Flag: `SDK_CAPABILITIES.reloadGrace`.
+- Also in 1.39.54, the session init no longer accepts `vectorDatabase`. Hosts do not read users' sealed databases;
+  upload vectors to the session (`uploadVectors`), or search them yourself and send the text found.
+
 A summary written by the host (1.39.53, node 8.79.0, contract v1.2 section 3a):
 - `sessionManager.sendMessagesStreaming(sessionId, { messages, summary: true }, handlers, options)` asks the host to
   summarise a conversation the caller holds instead of answering it. The conversation may end with any role.
@@ -4085,6 +4108,7 @@ A session settled by its host (1.39.51): `sessionManager.onSessionSettled(listen
   - the node's own (node 8.63.0+). A chat meets `expired` (its lifetime ran out), `last_connection_closed` and
     `settled_on_chain`; transcodes, renders and training have others.
   - `refused`: the node's SESSION_SETTLED refusal.
+  - `settled_at_init` (1.39.54): an init's acknowledgement said `settled: true` (node 8.81.0).
   - `chain`: the SDK's own chain read.
 - From node 8.74.0 the notice for a connection reading a reply comes after that reply's `stream_end`.
 - A listener that throws affects nothing. Flag: `SDK_CAPABILITIES.sessionSettledEvent`.

@@ -235,6 +235,7 @@ describe('SDK_CAPABILITIES (D22)', () => {
       refusedSessionTimeout: true,
       conversationSummary: true,
       depositTokensLeft: true,
+      reloadGrace: true,
     });
   });
 });

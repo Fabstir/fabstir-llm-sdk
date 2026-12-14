@@ -115,3 +115,13 @@ it('1.39.51 review: an async listener that rejects is caught too', async () => {
   process.off('unhandledRejection', unhandled);
   expect(unhandled).not.toHaveBeenCalled();
 });
+
+it('1.39.54: a storage manager that throws at once does not stop onSessionSettled', async () => {
+  const { mgr, ws } = manager();
+  mgr.storageManager = {};   // no updateConversationMetadata: throws TypeError if called directly
+  const settled = vi.fn();
+  mgr.onSessionSettled(settled);
+  ws.emit({ type: 'session_settled', session_id: '1433', job_id: '1839', reason: 'expired' });
+  await new Promise((r) => setTimeout(r, 10));
+  expect(settled).toHaveBeenCalledTimes(1);
+});

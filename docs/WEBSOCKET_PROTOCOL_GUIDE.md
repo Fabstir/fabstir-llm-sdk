@@ -166,7 +166,7 @@ key **per session**, and frames in both directions carry `session_id`:
 }
 ```
 
-The decrypted payload inside is the same `session_init` shape shown in §3 (chain_id, session_id, jobId, user_address, optional vector_database). Implemented in `SessionManager.sendEncryptedInit` (`SessionManager.ts:1847`).
+The decrypted payload inside is the same `session_init` shape shown in §3 (chain_id, session_id, jobId, user_address). A vector database is no longer named in the init (sdk-core 1.39.54): hosts do not read users' sealed databases. Implemented in `SessionManager.sendEncryptedInit` (`SessionManager.ts:1847`).
 
 ### 8. Encrypted Inference / Action Request
 

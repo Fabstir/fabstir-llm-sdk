@@ -291,15 +291,8 @@ export interface ExtendedSessionConfig extends SessionConfig {
   /** false → no S5 conversation log for this session: no initial write, no appends, no re-saves (1.39.0). */
   conversationLog?: boolean;
   groupId?: string; // NEW: Session Groups integration
-  /**
-   * Host-side loading of a vector database from S5 (Sub-phase 5.1.3). Incompatible with sealed RAG storage
-   * (1.39.0): a host cannot open a sealed manifest, and the plaintext path it named no longer exists. Kept
-   * only so existing configs type-check; use `ragConfig` (the client searches and sends context) instead.
-   */
-  vectorDatabase?: {
-    manifestPath: string; // S5 path to a plaintext manifest.json (legacy layout)
-    userAddress: string; // Owner address for verification
-  };
+  // `vectorDatabase` (host-side loading of a database from S5) is retired (owner decision 13 December 2026, running list
+  // item 8): hosts do not read users' sealed databases. Upload vectors to the session, or use `ragConfig`.
   webSearch?: SearchIntentConfig; // NEW: Web search configuration (Phase 2.2)
   /** Training M0 serve-back (E.2): load this session's own fine-tuned adapter. Session-scoped,
    *  scale 1.0, never visible to concurrent sessions on the same base model. */
@@ -719,7 +712,8 @@ export class SessionManager implements ISessionManager {
       session.status = 'completed';
       session.endTime = Date.now();
       if (session.conversationLog !== false) {
-        this.storageManager.updateConversationMetadata(sessionId, { status: 'completed', endTime: session.endTime })
+        // A storage manager that throws at once (disposed, a stub) cannot stop the mark or the announcement (1.39.54)
+        Promise.resolve().then(() => this.storageManager.updateConversationMetadata(sessionId, { status: 'completed', endTime: session.endTime! }))
           .catch(err => console.warn('[SessionManager] Failed to persist the settled status:', err));
       }
     }
@@ -3168,14 +3162,6 @@ export class SessionManager implements ISessionManager {
       initPayload.lora = buildLoraSessionField(config.lora);
     }
 
-    // NEW (Sub-phase 5.1.3): Include vector database info if provided
-    if (config.vectorDatabase) {
-      initPayload.vectorDatabase = {
-        manifestPath: config.vectorDatabase.manifestPath,
-        userAddress: config.vectorDatabase.userAddress
-      };
-    }
-
     // 4. Encrypt with EncryptionManager
     console.warn(`[SDK:encryptedInit:7] Encrypting session init payload...`);
     const encrypted = await this.encryptionManager.encryptSessionInit(
@@ -3224,8 +3210,11 @@ export class SessionManager implements ISessionManager {
           // the last, so an init that reports nothing reads as unknown, never as an older count or as 0 (1.39.39).
           const held = countOrUnknown(data.history_messages_held);
           const left = countOrUnknown(data.deposit_tokens_left);   // node 8.80.0 (1.39.53 CL1 L2)
+          // Node 8.81.0: the host has settled the session or begun to (1.39.54 RG1 J2). Only `true` counts; when present
+          // it wins over the figure, and the session is ended here: no new work, onSessionSettled fires.
+          const settled = data.settled === true;
           this.sessionInitInfo.set(sessionId.toString(), { ...(held === undefined ? {} : { historyMessagesHeld: held }),
-            ...(left === undefined ? {} : { depositTokensLeft: left }), at: Date.now() });
+            ...(settled ? { settled: true as const } : left === undefined ? {} : { depositTokensLeft: left }), at: Date.now() });
           // Bind the key's lifetime to the connection that carried the init. The
           // node registered it against this connection; a later one has no
           // session for it.
@@ -3234,6 +3223,14 @@ export class SessionManager implements ISessionManager {
             this.sessionKeyClient = ws;
           }
           resolve();
+          // Marked only once the init is whole, and never able to break it (1.39.54, node dev's result-fetch question):
+          // a result fetch inits on a session that is usually already completed, gets settled: true, and must still go
+          // on to send transcode_result. The awaiting caller resumes after this handler, so it sees the mark.
+          if (settled) {
+            try { this.markSettledByNode(sessionId.toString(), 'settled_at_init'); } catch (err) {
+              console.warn('[SessionManager] marking a session settled at init failed:', err);
+            }
+          }
         } else if (data.type === 'error') {
           console.error(`[SDK:encryptedInit:11b] Got error: ${data.message}`);
           clearTimeout(timeout);
@@ -3292,14 +3289,6 @@ export class SessionManager implements ISessionManager {
       jobId: jobId.toString(),
       user_address: userAddress
     };
-
-    // NEW (Sub-phase 5.1.3): Include vector database info if provided
-    if (config.vectorDatabase) {
-      initMessage.vector_database = {
-        manifest_path: config.vectorDatabase.manifestPath,
-        user_address: config.vectorDatabase.userAddress
-      };
-    }
 
     await ws.sendMessage(initMessage);
 
@@ -3894,6 +3883,58 @@ export class SessionManager implements ISessionManager {
     }
 
     return activeSessions;
+  }
+
+  /**
+   * Rejoin a session without sending a prompt (1.39.54 RG1 J1; node 8.81.0 `session-close-grace`): connect and send the
+   * session's usual encrypted init (its `lora` included: the host unloads an adapter at every close), and return the
+   * acknowledgement's fields. Nothing is billed. For a card chat after a page reload (adopt it again with
+   * `registerExternalSession`, then call this once the vault is open), or after a lost connection: a host that holds
+   * card chats through a grace (`sessionCloseGraceSecs`) goes on in the SAME session if this comes in time.
+   *
+   * - The SDK has ONE shared connection: joining a session moves it there, closing the connection of whichever other
+   *   session held it with code 1000, which ends (settles) that chat at once. Join only the chat the user is in; to
+   *   check another chat's state without ending the current one, do not call this.
+   * - A connection that already holds the session's key sends nothing; the last acknowledgement is returned.
+   * - `settled: true` in the result: the session is over (it is ended here, and onSessionSettled fires). Offer a new one.
+   * - Refused before any init is sent: SESSION_NOT_FOUND, SESSION_NOT_ACTIVE (ended, or settled here or on chain),
+   *   SESSION_JOIN_NEEDS_ENCRYPTION (a plaintext session: its acknowledgement carries none of these fields), and
+   *   SESSION_STATUS_UNREADABLE (a marked session whose chain read failed: retryable). That check may read the host's
+   *   /v1/version and the chain first.
+   * - SESSION_AUTH_DENIED from the host may be a chain read that failed just then: try once more. No connection at all
+   *   may be a network fault: the session may still be in its grace.
+   */
+  async joinSession(sessionId: bigint | string): Promise<SessionInitInfo> {
+    if (!this.initialized) throw new SDKError('SessionManager not initialized', 'SESSION_NOT_INITIALIZED');
+    const sessionIdStr = String(sessionId);
+    const session = this.sessions.get(sessionIdStr);
+    if (!session) throw new SDKError('Session not found', 'SESSION_NOT_FOUND');
+    this.refuseIfNoLongerActive(sessionIdStr, session);
+    if (!session.encryption || !this.encryptionManager) {
+      throw new SDKError('joinSession needs an encrypted session: a plaintext acknowledgement says nothing of the session. Nothing was sent.',
+        'SESSION_JOIN_NEEDS_ENCRYPTION', { sessionId: sessionIdStr, retryable: false });
+    }
+    const endpoint = this.requireEndpoint(session, BigInt(sessionIdStr));
+    // Settled on chain? Found out BEFORE the shared connection is moved: moving it closes another chat's socket with 1000,
+    // which settles that chat (review round 1)
+    await this.refuseIfSettledOnChain(sessionIdStr, session);
+    try {
+      await this.prepareSharedSocket(sessionIdStr, session, endpoint);
+      await this.ensureEncryptedInit(BigInt(sessionIdStr), sessionIdStr, session);
+    } catch (error: any) {
+      // The host refusing the init (the vault gate): its own code, so a caller can try once more (review round 1). The
+      // init layer keeps SESSION_INIT_ERROR with the node code (Milestone B1 D33); this call documents SESSION_AUTH_DENIED.
+      if (error?.code === 'SESSION_INIT_ERROR' && error?.details?.nodeCode === 'SESSION_AUTH_DENIED') {
+        throw new SDKError(error.message || 'session authorisation denied', 'SESSION_AUTH_DENIED',
+          { nodeCode: 'SESSION_AUTH_DENIED', sessionId: sessionIdStr, originalError: error });
+      }
+      const typed = this.typedChatError(error, sessionIdStr);
+      if (typed) throw typed;
+      throw error;
+    }
+    const info = this.sessionInitInfo.get(sessionIdStr);
+    if (!info) throw new SDKError('The host did not acknowledge the session init', 'SESSION_JOIN_NO_ACK', { sessionId: sessionIdStr, retryable: true });
+    return { ...info };
   }
 
   /**

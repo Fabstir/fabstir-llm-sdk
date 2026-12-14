@@ -300,4 +300,27 @@ describe('SessionManager Encryption (Phase 4.1)', () => {
     expect(hostPubKey).toBeDefined();
     expect(hostPubKey.length).toBe(66);  // 33 bytes compressed, hex-encoded
   });
+  // Running list item 8 (owner decision 13 December 2026): the session init no longer names a vector database. Hosts
+  // are not to read users' sealed databases; an old caller's field is never sent, encrypted or plaintext.
+  test('item 8: a vectorDatabase in an old caller\'s config is not in the encrypted init payload', async () => {
+    (sessionManager as any).wsClient = mockWebSocketClient;
+    const seal = vi.spyOn(encryptionManager, 'encryptSessionInit');
+    const config: any = { chainId: 84532, host: hostWallet.address, modelId: 'llama-3', paymentMethod: 'deposit', pricePerToken: 2000,
+      endpoint: 'http://localhost:8080', encryption: true, vectorDatabase: { manifestPath: 'home/vector-databases/x/manifest.json', userAddress: hostWallet.address } };
+    // the payload is sealed before anything is sent; this file's fake socket cannot send (a failure older than this test)
+    await (sessionManager as any).sendEncryptedInit(mockWebSocketClient, config, 123n, 456n).catch(() => {});
+    const payload: any = seal.mock.calls[0][1];
+    expect('vectorDatabase' in payload).toBe(false);
+    expect('vector_database' in payload).toBe(false);
+  });
+
+  test('item 8: nor in the plaintext init frame', async () => {
+    const ws: any = { sendMessage: vi.fn(async () => ({})) };
+    const config: any = { chainId: 84532, encryption: false, vectorDatabase: { manifestPath: 'm', userAddress: hostWallet.address } };
+    await (sessionManager as any).sendPlaintextInit(ws, config, 123n, 456n, hostWallet.address);
+    const frame = ws.sendMessage.mock.calls[0][0];
+    expect(frame.type).toBe('session_init');
+    expect('vector_database' in frame).toBe(false);
+    expect('vectorDatabase' in frame).toBe(false);
+  });
 });

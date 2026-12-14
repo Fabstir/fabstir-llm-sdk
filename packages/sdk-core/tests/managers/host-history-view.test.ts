@@ -405,3 +405,117 @@ describe('CL1 depositTokensLeft, and CS1 S3 completionTokens', () => {
     expect(onTokenUsage.mock.calls[0][0]).toMatchObject({ completionTokens: 30, promptTokens: 120 });
   });
 });
+
+/**
+ * 1.39.54 RG1 (node 8.81.0; docs/development/IMPLEMENTATION-RELOAD-GRACE-SDK.md J1-J3): a reloaded card chat keeps its
+ * session. joinSession re-inits without a prompt; the ack's `settled: true` ends the session here; the host's grace.
+ */
+describe('J2 settled on the encrypted ack', () => {
+  it('settled: true → SessionInitInfo.settled, the figure left out (settled wins), onSessionSettled once, the prompt never sent', async () => {
+    const { mgr, ws } = manager({ ack: { history_messages_held: 4, deposit_tokens_left: 5000, settled: true } });
+    const settled = vi.fn();
+    mgr.onSessionSettled(settled);
+    const onSessionInit = vi.fn();
+    const err: any = await mgr.sendPromptStreaming(A, 'hello', () => {}, { onSessionInit }).catch((e: any) => e);
+    expect(err).toMatchObject({ code: 'SESSION_NOT_ACTIVE' });
+    expect(ws.order).not.toContain('sent:encrypted_message');
+    const info = mgr.getSessionInitInfo(A);
+    expect(info.settled).toBe(true);
+    expect('depositTokensLeft' in info).toBe(false);
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(settled.mock.calls[0][0]).toMatchObject({ reason: 'settled_at_init' });
+  });
+
+  it.each([['absent', {}], ['false (never sent; not a settle)', { settled: false }], ['a string', { settled: 'true' }]])('settled %s: not settled', async (_l, ack) => {
+    const { mgr } = manager({ ack: { history_messages_held: 2, deposit_tokens_left: 10, ...ack } });
+    await mgr.sendPromptStreaming(A, 'hello', () => {});
+    const info = mgr.getSessionInitInfo(A);
+    expect('settled' in info).toBe(false);
+    expect(info.depositTokensLeft).toBe(10);
+  });
+});
+
+describe('J1 joinSession: rejoin without a prompt', () => {
+  it('sends the encrypted init and nothing else; returns the ack\'s fields', async () => {
+    const { mgr, ws } = manager({ ack: { history_messages_held: 12, deposit_tokens_left: 180000 } });
+    const info = await mgr.joinSession(A);
+    expect(ws.order).toEqual(['sent:encrypted_session_init']);
+    expect(info).toEqual({ historyMessagesHeld: 12, depositTokensLeft: 180000, at: expect.any(Number) });
+    expect(mgr.getSessionInitInfo(A)).toEqual(info);
+  });
+
+  it('re-sends the session\'s lora (the host unloads it at every close)', async () => {
+    const { mgr } = manager({ ack: {} });
+    const lora = { manifestCID: 'bafy-adapter', adapterSha256: 'ab'.repeat(32) };
+    mgr.getSession(SID).lora = lora;
+    const spy = vi.spyOn(mgr, 'sendEncryptedInit');
+    await mgr.joinSession(A);
+    expect(spy.mock.calls[0][1].lora).toEqual(lora);
+  });
+
+  it('a connection that already holds the session\'s key: nothing sent, the last ack returned', async () => {
+    const { mgr, ws } = manager({ ack: { history_messages_held: 3 } });
+    await mgr.joinSession(A);
+    ws.order.length = 0;
+    vi.spyOn(mgr, 'sharedConnectionHoldsKey').mockResolvedValue(true);
+    const info = await mgr.joinSession(A);
+    expect(ws.order).toEqual([]);
+    expect(info.historyMessagesHeld).toBe(3);
+  });
+
+  it('the ack says settled: returned with settled true, and the session is ended here', async () => {
+    const { mgr } = manager({ ack: { settled: true } });
+    const info = await mgr.joinSession(A);
+    expect(info.settled).toBe(true);
+    await expect(mgr.sendPromptStreaming(A, 'hello', () => {})).rejects.toMatchObject({ code: 'SESSION_NOT_ACTIVE' });
+  });
+
+  it.each([
+    ['an unknown session', (m: any) => m.sessions.clear(), 'SESSION_NOT_FOUND'],
+    ['a session ended here', (m: any) => { m.getSession(SID).status = 'ended'; }, 'SESSION_NOT_ACTIVE'],
+    ['a plaintext session', (m: any) => { m.getSession(SID).encryption = false; }, 'SESSION_JOIN_NEEDS_ENCRYPTION'],
+  ])('%s: refused before any contact', async (_l, change, code) => {
+    const { mgr, ws } = manager({ ack: {} });
+    change(mgr);
+    await expect(mgr.joinSession(A)).rejects.toMatchObject({ code });
+    expect(ws.order).toEqual([]);
+  });
+});
+
+describe('J3 the host\'s grace', () => {
+  it.each([
+    [{ capabilities: { sessionCloseGraceSecs: 900 } }, 900],
+    [{ capabilities: { sessionCloseGraceSecs: 0 } }, 0],
+    [{ capabilities: { sessionCloseGraceSecs: 3600 } }, 3600],
+    [{ capabilities: { sessionCloseGraceSecs: 3601 } }, undefined],
+    [{ capabilities: { sessionCloseGraceSecs: '900' } }, undefined],
+    [{ capabilities: { sessionCloseGraceSecs: 1.5 } }, undefined],
+    [{ features: ['reload-grace', 'session-close-grace'], capabilities: {} }, undefined],   // never the feature names
+  ])('%j → %s', async (body, want) => {
+    const { readHostHistorySettings } = await import('../../src/utils/host-history-settings');
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => body })));
+    const s = await readHostHistorySettings('https://h.invalid');
+    expect(s.sessionCloseGraceSecs).toBe(want);
+  });
+});
+
+describe('1.39.54 review round 1', () => {
+  it('the host refusing the init SESSION_AUTH_DENIED reaches joinSession\'s caller as SESSION_AUTH_DENIED (retry once)', async () => {
+    const { mgr, ws } = manager({ ack: null });
+    const send = ws.sendWithoutResponse;
+    ws.sendWithoutResponse = async (m: any) => {
+      await send(m);
+      if (m.type === 'encrypted_session_init') setTimeout(() => ws.emit({ type: 'error', code: 'SESSION_AUTH_DENIED', session_id: m.session_id, message: 'not authorised for this job' }), 0);
+    };
+    await expect(mgr.joinSession(A)).rejects.toMatchObject({ code: 'SESSION_AUTH_DENIED', details: expect.objectContaining({ nodeCode: 'SESSION_AUTH_DENIED' }) });
+  });
+
+  it('a session found settled on chain is refused before another chat\'s socket is touched', async () => {
+    const { mgr, ws } = manager({ ack: {} });
+    mgr.wsSessionId = '999';   // another chat holds the shared socket
+    const disconnect = vi.spyOn(ws, 'disconnect');
+    vi.spyOn(mgr, 'refuseIfSettledOnChain').mockRejectedValue(Object.assign(new Error('settled'), { code: 'SESSION_NOT_ACTIVE' }));
+    await expect(mgr.joinSession(A)).rejects.toMatchObject({ code: 'SESSION_NOT_ACTIVE' });
+    expect(disconnect).not.toHaveBeenCalled();
+  });
+});

@@ -205,7 +205,8 @@ export type ThinkingMode = 'enabled' | 'disabled' | 'low' | 'medium' | 'high';
 /**
  * A session settled (1.39.51, `sessionManager.onSessionSettled`): it takes no more work; open a new one (Continue Chat).
  * `reason` is the node's (`expired`, `last_connection_closed`, `settled_on_chain`, …), `refused` (its SESSION_SETTLED
- * refusal), or `chain` (the SDK's own read).
+ * refusal), `settled_at_init` (an init's acknowledgement said `settled: true`, node 8.81.0; 1.39.54), or `chain` (the
+ * SDK's own read).
  */
 export interface SessionSettledEvent {
   sessionId: bigint;
@@ -361,6 +362,9 @@ export interface SessionInitInfo {
    *  1.39.53 CL1): present when the host already holds a count. 0 = the next prompt is refused DEPOSIT_EXHAUSTED.
    *  `undefined` = no figure (a new session, a host restart, an older node): keep your own. */
   depositTokensLeft?: number;
+  /** The host has settled the session or begun to (node 8.81.0 settled: true; 1.39.54 RG1): the session is over; offer a
+   *  new one. When present, depositTokensLeft is left out. Absent = this host has not settled it. */
+  settled?: true;
   /** When the ack arrived (ms since the epoch). */
   at: number;
 }

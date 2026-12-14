@@ -11,7 +11,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { SessionManager } from '../../src/managers/SessionManager';
 import { SDK_CAPABILITIES } from '../../src/capabilities';
-import { FakeWebSocket, transcodeReady } from '../helpers/session-doubles';
+import { FakeWebSocket, transcodeReady, makeFakeEncryptionManager, fakeHostManager } from '../helpers/session-doubles';
 import { MODEL, HOST } from '../training/fixtures';
 
 const MARKER = 'session-job-completion';
@@ -369,4 +369,55 @@ describe('H5/H6: node codes and billing', () => {
 
 it('J13: flags', () => {
   expect([(SDK_CAPABILITIES as any).jobCompletionNodes, (SDK_CAPABILITIES as any).transcodeResultFetch]).toEqual([true, true]);
+});
+
+/**
+ * 1.39.54 (node dev, 13 December): from node 8.81.0 a result fetch's init on an already-completed session is acknowledged
+ * with `settled: true`, and the node still answers transcode_result there. The settled ack must never stop the fetch or
+ * the recovery loop: a finished film's result would be lost after any drop. Here the REAL sendEncryptedInit runs.
+ */
+class SettledNodeSocket extends NodeSocket {
+  send(data: string) {
+    super.send(data);
+    const frame = JSON.parse(data);
+    if (frame.type === 'encrypted_session_init') {
+      setTimeout(() => {
+        this.onmessage?.({ data: JSON.stringify({ type: 'session_init_ack', session_id: frame.session_id, status: 'success', settled: true }) });
+        this.onmessage?.({ data: JSON.stringify({ type: 'session_settled', session_id: frame.session_id, job_id: '2866', reason: 'work_finished' }) });
+      }, 0);
+    }
+  }
+}
+const realInit = (mgr: any) => {
+  vi.mocked(mgr.sendEncryptedInit).mockRestore();
+  const fake = makeFakeEncryptionManager();
+  mgr.encryptionManager = { ...mgr.encryptionManager, encryptSessionInit: fake.encryptSessionInit, getRecoveryPublicKey: fake.getRecoveryPublicKey, getWsClientAddress: fake.getWsClientAddress };
+  mgr.hostManager = { ...(mgr.hostManager ?? {}), ...fakeHostManager() };
+};
+
+describe('1.39.54: a settled acknowledgement never stops a result fetch', () => {
+  // This harness's storage manager has no updateConversationMetadata: marking the session settled meets a storage that
+  // throws at once, which must not stop the init either (it hung the fetch before the fix).
+  it('fetchTranscodeResult: the init is acked settled (and the notice follows); transcode_result is still sent and answered', async () => {
+    fetchAnswers = [COMPLETE];
+    vi.stubGlobal('WebSocket', SettledNodeSocket);
+    const mgr = manager();
+    realInit(mgr);
+    await expect(mgr.fetchTranscodeResult('1433', 'task-1')).resolves.toMatchObject({ status: 'complete', result: { outputs: [{ cid: 'bOut' }] } });
+    expect(fetches).toHaveLength(1);
+    expect(mgr.getSessionInitInfo('1433')?.settled).toBe(true);   // the SDK knows the session is over; the fetch went on
+  });
+
+  it('the recovery loop: every fetch after the drop meets a settled ack, and the stored result still arrives', async () => {
+    fetchAnswers = [{ type: 'transcode_result_pending', taskId: 'task-1' }, COMPLETE];
+    const mgr = manager();
+    const handle = await mgr.submitTranscode('1433', 'bA', ['mp4'] as any);
+    const ws = FakeWebSocket.instances[0];
+    deliver(ws, { type: 'transcode_accepted', taskId: 'task-1' });
+    realInit(mgr);
+    vi.stubGlobal('WebSocket', SettledNodeSocket);   // the recovery's own connections meet an 8.81.0 node
+    ws.drop();
+    await expect(handle.result).resolves.toMatchObject({ taskId: 'task-1', outputs: [{ cid: 'bOut' }] });
+    expect(fetches).toHaveLength(2);
+  });
 });
