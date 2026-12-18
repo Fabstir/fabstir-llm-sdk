@@ -255,3 +255,73 @@ describe('fake-s5 conformance (beta.56): delete', () => {
     expect(await fs.delete('home/d/sub')).toBe(true);
   });
 });
+
+/**
+ * Storage size V2, 0.1 (plan §6 Phase 0): blobs with no path (S10), the portal's 32 MiB refusal (P1) in s5js's own
+ * error shape (S2), and failure injection for uploads. The real library is pinned in `beta56-blob-pins.test.ts`.
+ */
+describe('fake-s5 conformance (beta.56): blobs with no path', () => {
+  const LIMIT = 32 * 1024 * 1024;
+  const S2 = 'Failed to upload blob with 3 tries for each available portal';
+
+  test('uploadBlobWithoutEncryption: { hash (32 bytes, BLAKE3), size }; downloadByCID gives the bytes back; no path, no directory (fs5.js:768-774)', async () => {
+    const net = new FakeS5Network();
+    const tab = net.tab();
+    const bytes = new Uint8Array([0xff, 1, 2, 3]);
+    const dirsBefore = net.dirPaths();
+    const r = await tab.fs.uploadBlobWithoutEncryption(new Blob([bytes]));
+    expect(r.hash).toBeInstanceOf(Uint8Array);
+    expect(r.hash.length).toBe(32);
+    expect(hex(r.hash)).toBe(hex(blake3(bytes)));
+    expect(r.size).toBe(4);
+    expect(Array.from(await net.tab().downloadByCID(r.hash))).toEqual([0xff, 1, 2, 3]);
+    expect(net.filePaths()).toEqual([]);
+    expect(net.dirPaths()).toEqual(dirsBefore);
+    expect(net.writes).toEqual([]);
+    expect(net.uploads.map((u) => u.hash)).toEqual([hex(r.hash)]);
+  });
+
+  test('the same bytes twice: one blob, the same hash (content addressing)', async () => {
+    const tab = new FakeS5Network().tab();
+    const a = await tab.fs.uploadBlobWithoutEncryption(new Blob([new Uint8Array([7, 7])]));
+    const b = await tab.fs.uploadBlobWithoutEncryption(new Blob([new Uint8Array([7, 7])]));
+    expect(hex(a.hash)).toBe(hex(b.hash));
+  });
+
+  test('P1/S2: over 33,554,432 bytes is refused with s5js\'s one generic error and stores nothing; exactly the limit passes', async () => {
+    const net = new FakeS5Network();
+    const tab = net.tab();
+    const over = new Uint8Array(LIMIT + 1);
+    await expect(tab.fs.uploadBlobWithoutEncryption(new Blob([over]))).rejects.toThrow(S2);
+    expect(net.blobs.size).toBe(0);
+    expect(net.uploads).toEqual([]);
+    const at = await tab.fs.uploadBlobWithoutEncryption(new Blob([new Uint8Array(LIMIT)]));
+    expect(at.size).toBe(LIMIT);
+  });
+
+  test('P1: a put over the limit is refused the same way, and writes nothing in the directory', async () => {
+    const net = new FakeS5Network();
+    const tab = net.tab();
+    await expect(tab.fs.put('home/d/big', new Uint8Array(LIMIT + 1))).rejects.toThrow(S2);
+    expect(net.filePaths()).toEqual([]);
+    expect(net.writes).toEqual([]);
+  });
+
+  test('upload failures are injectable (op "upload", matched by the blob hash): the next one throws, then it passes', async () => {
+    const net = new FakeS5Network();
+    const tab = net.tab();
+    net.fail('upload', /.*/, 'network');
+    await expect(tab.fs.uploadBlobWithoutEncryption(new Blob([new Uint8Array([1])]))).rejects.toThrow('WebSocket connection closed');
+    expect(net.blobs.size).toBe(0);
+    await expect(tab.fs.uploadBlobWithoutEncryption(new Blob([new Uint8Array([1])]))).resolves.toMatchObject({ size: 1 });
+  });
+
+  test('an upload failure after the blob landed ("lands, then throws") is injectable too', async () => {
+    const net = new FakeS5Network();
+    const tab = net.tab();
+    net.failAfterLanding('upload', /.*/, 'network');
+    const err = await tab.fs.uploadBlobWithoutEncryption(new Blob([new Uint8Array([5])])).catch((e) => e);
+    expect(err.message).toBe('WebSocket connection closed');
+    expect(net.blobs.has(hex(blake3(new Uint8Array([5]))))).toBe(true);
+  });
+});

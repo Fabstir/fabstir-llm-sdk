@@ -95,6 +95,7 @@ export type { SessionJobParams, DepositBalances } from './managers/PaymentManage
 
 // Sealed storage (1.39.0): capability flags and the migration report shapes
 export { SDK_CAPABILITIES } from './capabilities';
+export { ITEM_MAX_BYTES as STORAGE_ITEM_MAX_BYTES } from './storage/sealed/sealed-sequence';
 export type { RagMigrationReport, RagMigrationEntry, RagMigrationStatus, MigrationProgress, DiscardUnreadable } from './storage/sealed/rag-migration';
 export type { DatabaseMetadata } from './database/types';
 export type { LogMigrationReport } from './managers/StorageManager';
@@ -285,5 +286,5 @@ export type { BundlerSendUserOpConfig, UnpackedUserOpV07 } from './wallet';
 export { WebSocketClient } from './websocket/WebSocketClient';
 
 // Version
-export const VERSION = '1.39.55';
+export const VERSION = '1.39.56';
 export const SDK_TYPE = 'browser';

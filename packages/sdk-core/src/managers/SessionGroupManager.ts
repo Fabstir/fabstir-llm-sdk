@@ -10,10 +10,13 @@ import type {
   ChatSession,
   ChatMessage,
 } from '../types/session-groups.types';
-import { SessionGroupStorage, newerThan } from '../storage/SessionGroupStorage';
+import { SessionGroupStorage, newerThan, type SessionGroupSaveScope } from '../storage/SessionGroupStorage';
 import { AsyncMutex } from '../utils/AsyncMutex';
 import { SDKError } from '../types';
 import { rethrowDisposal } from '../utils/disposal';
+import { chatStamp } from '../storage/session-group-layout';
+import { checkItems } from '../storage/sealed/sealed-sequence';
+import { retryableOf } from '../storage/sealed/sealed-io';
 
 /**
  * A save failure that proves nothing reached S5: the connection gate refuses before s5js sees the call (1.39.30). Any
@@ -22,6 +25,21 @@ import { rethrowDisposal } from '../utils/disposal';
 function savedNothing(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === 'STORAGE_OFFLINE' || code === 'STORAGE_CLEANUP';
+}
+
+/**
+ * A failed `addMessage` save (1.39.56): the message is kept in memory and goes out with the chat's next save. The error
+ * keeps its own code and gains `details.kept: true`; one that is not an SDKError is typed S5_IO_ERROR.
+ */
+function kept(error: unknown): unknown {
+  rethrowDisposal(error);   // a sign-out is not "kept": nothing will save it
+  if (error instanceof SDKError) {
+    error.details = { ...(error.details ?? {}), kept: true };
+    return error;
+  }
+  const e = error as { message?: unknown; code?: unknown } | null;
+  return new SDKError(typeof e?.message === 'string' ? e.message : String(error), typeof e?.code === 'string' ? e.code : 'S5_IO_ERROR',
+    { cause: error, retryable: retryableOf(error), kept: true });
 }
 
 /**
@@ -54,6 +72,14 @@ export class SessionGroupManager implements ISessionGroupManager {
    * is not a new version of its chat: it is the current object, or an older one a caller still held.
    */
   private knownChats = new WeakSet<ChatSession>();
+  /**
+   * Per group, the chats memory holds unsaved (1.39.56): a chat whose save failed, one a `mutate` is about to change, one
+   * memory kept over another copy in a merge, one put back after a failed delete. Each goes out with the group's next
+   * save, whatever that save is for, as a replace (never an append), and leaves this set only when a save that carried
+   * it succeeds. (The group's own fields need no such list: the store writes its record whenever they differ from what it
+   * last read or wrote.)
+   */
+  private unsaved = new Map<string, Set<string>>();
   /** Set by `dispose()`: every public member refuses from then on (plan §26 GG1). */
   private disposed = false;
 
@@ -94,6 +120,7 @@ export class SessionGroupManager implements ISessionGroupManager {
     for (const [sessionId, session] of Object.entries(chats)) {
       const held = this.chatInMemory(loaded.id, sessionId);
       const kept = held && chatStamp(held) > chatStamp(session) ? held : session;
+      if (kept === held && held !== session && this.storage) this.markUnsaved(loaded.id, sessionId);   // storage holds the older
       chats[sessionId] = kept;
       this.chatStorage.set(sessionId, kept);
       if (kept && typeof kept === 'object') this.knownChats.add(kept);
@@ -167,12 +194,46 @@ export class SessionGroupManager implements ISessionGroupManager {
     }
   }
 
-  /** Save the group as it is in memory when its turn under the lock comes — never an object captured earlier. */
-  private persist(groupId: string): Promise<void> {
+  /**
+   * Save the group as it is in memory when its turn under the lock comes — never an object captured earlier. The store
+   * writes only `scope` (1.39.56): a chat named there that memory no longer holds (deleted meanwhile) is left out.
+   */
+  private persist(groupId: string, scope: SessionGroupSaveScope = { record: true }): Promise<void> {
     return this.groupLock.withLock(groupId, async () => {
       const group = this.groups.get(groupId);
-      if (group && this.storage) await this.storage.save(group);
+      if (group && this.storage) await this.saveGroup(group, scope);
     });
+  }
+
+  private markUnsaved(groupId: string, sessionId: string): void {
+    const set = this.unsaved.get(groupId) ?? new Set<string>();
+    set.add(sessionId);
+    this.unsaved.set(groupId, set);
+  }
+
+  /**
+   * The one way this manager saves (1.39.56), under the group's lock: `scope`, with every chat in `unsaved` added as a
+   * replace. A chat named that memory no longer holds (deleted meanwhile) is left out. On failure every chat it was
+   * writing or deleting is unsaved; on success, what it carried is not — except a chat marked while it was in flight.
+   */
+  private async saveGroup(group: SessionGroup, scope: SessionGroupSaveScope): Promise<void> {
+    const data = group.chatSessionsData ?? {};
+    const held = (id: string) => Object.prototype.hasOwnProperty.call(data, id) && !!data[id];
+    const pending = this.unsaved.get(group.id);
+    const atEntry = new Set(pending ?? []);   // a mark made while this save is in flight is not this save's to clear
+    const named = (scope.chats ?? []).filter((c) => held(c.sessionId)).map((c) => (pending?.has(c.sessionId) ? { sessionId: c.sessionId } : c));
+    const extra = [...(pending ?? [])].filter((id) => held(id) && !named.some((c) => c.sessionId === id)).map((sessionId) => ({ sessionId }));
+    const full: SessionGroupSaveScope = scope.chats || extra.length ? { ...scope, chats: [...named, ...extra] } : scope;
+    try {
+      await this.storage!.save(group, { scope: full });
+    } catch (error) {
+      for (const c of full.chats ?? []) this.markUnsaved(group.id, c.sessionId);
+      for (const d of full.deleted ?? []) this.markUnsaved(group.id, d.sessionId);
+      throw error;
+    }
+    const now = this.unsaved.get(group.id);
+    for (const c of full.chats ?? []) if (atEntry.has(c.sessionId)) now?.delete(c.sessionId);
+    for (const id of [...(now ?? [])]) if (!held(id)) now!.delete(id);
   }
 
   /**
@@ -257,10 +318,10 @@ export class SessionGroupManager implements ISessionGroupManager {
       this.groups.set(id, group);
       try {
         console.log(`[Enhanced S5.js] Creating session group: /home/session-groups/${id}/`);
-        await storage.save(group);
+        await this.saveGroup(group, { record: true });
         console.log(`[Enhanced S5.js] Session group saved successfully`);
       } catch (err) {
-        if (savedNothing(err)) this.groups.delete(id);
+        if (savedNothing(err)) { this.groups.delete(id); this.unsaved.delete(id); }
         throw err;
       }
     });
@@ -428,7 +489,8 @@ export class SessionGroupManager implements ISessionGroupManager {
     }
 
     this.touch(group);
-    await this.persist(groupId);
+    // Each chat passed is saved only if it changed (a whole record passed writes the one chat that did: R2, 1.39.56).
+    await this.persist(groupId, { record: true, chats: Object.keys(updates.chatSessionsData ?? {}).map((sessionId) => ({ sessionId, ifChanged: true })) });
     return group;
   }
 
@@ -457,7 +519,7 @@ export class SessionGroupManager implements ISessionGroupManager {
       current.deleted = true;
       this.touch(current);
       try {
-        if (this.storage) await this.storage.save(current);
+        if (this.storage) await this.saveGroup(current, { record: true });
       } catch (error) {
         const restored = this.groups.get(groupId)!; // a list may have put a new object in memory during the save
         restored.deleted = before;
@@ -730,10 +792,10 @@ export class SessionGroupManager implements ISessionGroupManager {
       if (!target) throw new Error(`Session group not found: ${groupId}`);
       this.addChat(target, session);
       try {
-        await storage.save(target);
+        await this.saveGroup(target, { chats: [{ sessionId }] });
         console.log(`[SessionGroupManager.startChatSession] ✅ Saved session ${sessionId} to S5`);
       } catch (error) {
-        if (savedNothing(error)) this.withdrawChat(target, session);
+        if (savedNothing(error)) { this.withdrawChat(target, session); this.unsaved.get(groupId)?.delete(sessionId); }
         throw error;
       }
     });
@@ -836,10 +898,12 @@ export class SessionGroupManager implements ISessionGroupManager {
   }
 
   /**
-   * Add a message to a chat session
+   * Add a message to a chat session, and save it: the store writes the end of the chat only (1.39.56).
    *
-   * NOTE: This is a minimal implementation for UI testing compatibility.
-   * Persists the updated session to S5 storage.
+   * A message over 8 MiB is refused STORAGE_ITEM_TOO_LARGE before anything changes. A failed save rejects with its own
+   * code and `details.kept: true`: the message stays in the chat in memory and goes out with the chat's next save. The
+   * same message object passed again is not added a second time — the call only saves — so retrying with the same
+   * arguments is safe.
    */
   async addMessage(
     groupId: string,
@@ -847,6 +911,7 @@ export class SessionGroupManager implements ISessionGroupManager {
     message: ChatMessage
   ): Promise<void> {
     this.ensureNotDisposed();
+    checkItems([message], 'a session group chat');
     if (!(await this.getChatSession(groupId, sessionId))) {
       throw new Error(`Session ${sessionId} not found in group ${groupId}`);
     }
@@ -858,9 +923,11 @@ export class SessionGroupManager implements ISessionGroupManager {
       if (!session) {
         throw new Error(`Session ${sessionId} not found in group ${groupId}`);
       }
-      session.messages.push(message);
-      this.stampChat(session);
-      session.updated = Date.now();
+      if (!session.messages.includes(message)) {
+        session.messages.push(message);
+        this.stampChat(session);
+        session.updated = Date.now();
+      }
       this.chatStorage.set(sessionId, session);
 
       const group = this.groups.get(groupId);
@@ -872,12 +939,10 @@ export class SessionGroupManager implements ISessionGroupManager {
         // Persist to S5
         if (this.storage) {
           try {
-            await this.storage.save(group);
+            await this.saveGroup(group, { chats: [{ sessionId, append: true }] });
             console.log(`[SessionGroupManager.addMessage] ✅ Saved message to S5 for session ${sessionId}`);
           } catch (error) {
-            rethrowDisposal(error);
-            console.error(`[SessionGroupManager.addMessage] ❌ Failed to save to S5:`, error);
-            // Don't throw - message is already in memory, S5 is best-effort
+            throw kept(error);
           }
         } else {
           console.warn('[SessionGroupManager.addMessage] ⚠️  S5 storage not available, message only in memory');
@@ -917,6 +982,7 @@ export class SessionGroupManager implements ISessionGroupManager {
       if (!before) {
         throw new Error(`Session ${sessionId} not found in group ${groupId}`);
       }
+      this.markUnsaved(groupId, sessionId);   // what `mutate` changes is unsaved until a save carries it
       const returned: unknown = mutate(before);
       if (returned && typeof (returned as any).then === 'function') throw refuse();
       // Read again: `mutate` may have swapped the chat object (updateSessionGroup) or changed the group.
@@ -927,7 +993,7 @@ export class SessionGroupManager implements ISessionGroupManager {
       group.chatSessionsData = group.chatSessionsData || {};
       group.chatSessionsData[sessionId] = session;
       this.touch(group);
-      if (this.storage) await this.storage.save(group);
+      if (this.storage) await this.saveGroup(group, { chats: [{ sessionId }] });
       return session;
     });
   }
@@ -935,8 +1001,8 @@ export class SessionGroupManager implements ISessionGroupManager {
   /**
    * Delete a chat session from a group
    *
-   * Removes the session from both memory and S5 storage.
-   * Updates the group's session list and persists changes to S5.
+   * Removes the session from memory and marks it deleted in storage (1.39.56). A failed save rejects, and the chat is
+   * put back in memory where it was: calling again finishes the delete.
    */
   async deleteChatSession(groupId: string, sessionId: string): Promise<void> {
     this.ensureNotDisposed();
@@ -950,6 +1016,7 @@ export class SessionGroupManager implements ISessionGroupManager {
 
     // Lock covers mutation + save to prevent concurrent overwrites
     await this.groupLock.withLock(groupId, async () => {
+      const removed = this.chatInMemory(groupId, sessionId) ?? session;
       // Remove from memory cache
       this.chatStorage.delete(sessionId);
       console.log(`[SessionGroupManager.deleteChatSession] Removed session ${sessionId} from memory`);
@@ -961,6 +1028,7 @@ export class SessionGroupManager implements ISessionGroupManager {
         return;
       }
 
+      const position = group.chatSessions.indexOf(sessionId);
       // Create a NEW group object instead of mutating the cached one
       const updatedGroup: SessionGroup = {
         ...group,
@@ -982,13 +1050,23 @@ export class SessionGroupManager implements ISessionGroupManager {
 
       // Persist to S5
       if (this.storage) {
+        // The marker carries the stamp of the delete: later than the chat's own, so the stamps decide against any copy
+        // of the chat older than the delete (an old group file, plan §4.1).
+        const stamp = Math.max(Date.now(), chatStamp(removed) + 1);
         try {
-          await this.storage.save(updatedGroup);
+          await this.saveGroup(updatedGroup, { record: true, deleted: [{ sessionId, stamp }] });
           console.log(`[SessionGroupManager.deleteChatSession] ✅ Persisted deletion to S5 for session ${sessionId}`);
         } catch (error) {
-          rethrowDisposal(error);
-          console.error(`[SessionGroupManager.deleteChatSession] ❌ Failed to save to S5:`, error);
-          // Don't throw - session is already deleted from memory, S5 is best-effort
+          // Put back in memory, in its place, in the group memory holds now (a list may have replaced it meanwhile).
+          const current = this.groups.get(groupId)!;
+          if (!current.chatSessions.includes(sessionId)) {
+            current.chatSessions = [...current.chatSessions];
+            current.chatSessions.splice(position < 0 ? current.chatSessions.length : Math.min(position, current.chatSessions.length), 0, sessionId);
+          }
+          current.chatSessionsData = { ...(current.chatSessionsData ?? {}), [sessionId]: removed };
+          this.chatStorage.set(sessionId, removed);
+          this.touch(current);
+          throw error;
         }
       } else {
         console.warn('[SessionGroupManager.deleteChatSession] ⚠️  S5 storage not available, deletion only in memory');
@@ -1004,11 +1082,5 @@ export class SessionGroupManager implements ISessionGroupManager {
   }
 }
 
-/**
- * A chat's stamp, epoch ms: the later of the `revision` this manager gives it and the `updated` its callers move — so
- * chats written before 1.39.26, and a later `addMessage` from a tab on an older SDK, still compare. Neither: the oldest.
- */
-function chatStamp(session: ChatSession | null | undefined): number {
-  const stamp = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : -Infinity);
-  return Math.max(stamp(session?.revision), stamp(session?.updated));
-}
+// A chat's stamp (`chatStamp`, the later of `revision` and `updated`) is in storage/session-group-layout.ts since
+// 1.39.56: the store's reading of an old group file decides between two copies of a chat by the same rule.

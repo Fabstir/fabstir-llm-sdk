@@ -199,13 +199,13 @@ export interface ISessionGroupManager {
   /**
    * Delete a chat session from a group
    *
-   * Removes the session from both memory and S5 storage.
-   * Updates the group's session list and persists changes to S5.
+   * Removes the session from memory and marks it deleted in storage. Since 1.39.56 a failed save rejects (it used to be
+   * logged and swallowed), and the chat is put back in memory where it was, so calling again finishes the delete.
    *
    * @param groupId - Session group ID
    * @param sessionId - Chat session ID to delete
    * @returns Promise that resolves when deletion is complete
-   * @throws {Error} If session or group not found
+   * @throws {Error} If the group is not found, or the save fails (its own storage code)
    */
   deleteChatSession(groupId: string, sessionId: string): Promise<void>;
 
@@ -236,11 +236,19 @@ export interface ISessionGroupManager {
   ): Promise<SessionGroup>;
 
   /**
-   * Add a message to a chat session
+   * Add a message to a chat session, and save it. Storage writes the end of the chat only (1.39.56): a change to a message
+   * already saved is saved by `updateChatSession` or `updateSessionGroup`, not by the next `addMessage`.
+   *
+   * Since 1.39.56 a failed save rejects (it used to be logged and swallowed) with its own storage code and
+   * `details.kept: true`: the message stays in the chat in memory and goes out with the chat's next save. Passing the
+   * SAME message object again does not add it twice — the call only saves again — so a retry is safe.
    *
    * @param groupId - Session group ID
    * @param sessionId - Chat session ID
    * @param message - Message to add
+   * @throws {SDKError} STORAGE_ITEM_TOO_LARGE (details `bytes`, `limit`, `where`; not retryable) for a message over
+   *   8 MiB, before anything changes
+   * @throws {SDKError} the save's own code (`STORAGE_OFFLINE`, `S5_IO_ERROR`, …) with `details.kept: true`
    * @throws {Error} If group or session not found — also when the chat was deleted while this call waited (1.39.25)
    */
   addMessage(

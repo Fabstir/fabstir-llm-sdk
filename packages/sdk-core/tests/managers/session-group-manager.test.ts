@@ -267,7 +267,8 @@ describe('SessionGroupManager', () => {
       });
 
       expect(mockStorage.save).toHaveBeenCalledTimes(1);
-      expect(mockStorage.save).toHaveBeenCalledWith(expect.objectContaining({ id: group.id }));
+      // 1.39.56: the store is also told what changed (the record; no chat was passed)
+      expect(mockStorage.save).toHaveBeenCalledWith(expect.objectContaining({ id: group.id }), { scope: { record: true, chats: [] } });
     });
 
     it('should not fail when storage is not available', async () => {
@@ -476,7 +477,8 @@ describe('SessionGroupManager', () => {
       await storageManager.setDefaultDatabase(group.id, testOwner, 'db-persist');
 
       expect(mockStorage.save).toHaveBeenCalledTimes(1);
-      expect(mockStorage.save).toHaveBeenCalledWith(expect.objectContaining({ id: group.id }));
+      // 1.39.56: the store is also told what changed (the record)
+      expect(mockStorage.save).toHaveBeenCalledWith(expect.objectContaining({ id: group.id }), { scope: { record: true } });
     });
   });
 

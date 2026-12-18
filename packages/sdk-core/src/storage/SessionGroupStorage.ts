@@ -1,7 +1,7 @@
 // Copyright (c) 2025 Fabstir
 // SPDX-License-Identifier: BUSL-1.1
 
-import type { SessionGroup } from '../types/session-groups.types';
+import type { SessionGroup, ChatSession } from '../types/session-groups.types';
 import type { EncryptionManager } from '../managers/EncryptionManager';
 import type { EncryptedStorage } from '../interfaces/IEncryptionManager';
 import type { StorageManager } from '../managers/StorageManager';
@@ -9,7 +9,16 @@ import { mapWithConcurrency } from '../utils/concurrency';
 import { rethrowDisposal } from '../utils/disposal';
 import { SDKError } from '../types';
 import type { StorageSealer } from './sealed/StorageSealer';
-import { isS5Absent } from './sealed/sealed-io';
+import { isS5Absent, ioFailure, SealedIO, type ListEntry } from './sealed/sealed-io';
+import { openHead, readItems, writeSequence, checkItems, STORE_ITEM_MAX_BYTES, type SequenceStore } from './sealed/sealed-sequence';
+import { sha256 } from '@noble/hashes/sha256';
+import { retryableOf } from './sealed/sealed-io';
+import { cborBytes } from './sealed/StorageSealer';
+import { bytesToHex } from '../crypto/utilities';
+import {
+  RECORD_NAME, v3RootOf, groupDirOf, recordPathOf, chatNameOf, chatPathOf, chatSpecOf, openRecord, checkChatHead, layOver,
+  sealRecord, chatHeadRecord, type ChatHead, type ChatHeadRecord, type V3Pieces,
+} from './session-group-layout';
 
 /**
  * Options for saving session groups
@@ -40,6 +49,27 @@ export interface SessionGroupSaveOptions {
    * Delay between verification retries in ms (default: 1000)
    */
   verifyRetryDelayMs?: number;
+
+  /**
+   * What changed (storage size V2, 1.39.56): only that is written. Without a scope, the record and every chat the group
+   * holds are compared and what differs is written; a chat is never marked deleted without `deleted` naming it.
+   */
+  scope?: SessionGroupSaveScope;
+}
+
+/** What a save writes in layout v3 (plan §2.2). */
+export interface SessionGroupSaveScope {
+  /** The group's own fields: its record. */
+  record?: boolean;
+  /**
+   * These chats, from `group.chatSessionsData`. `append`: only messages were added at the end (`addMessage`); the chat's
+   * own object is then appended onto the head it was loaded from or last saved as (plan D21), and replaced otherwise.
+   * `ifChanged`: a chat whose content is the one this store last read or wrote writes nothing and reads nothing (a whole
+   * `chatSessionsData` passed to `updateSessionGroup`).
+   */
+  chats?: Array<{ sessionId: string; append?: boolean; ifChanged?: boolean }>;
+  /** These chats are deleted: each head becomes a marker carrying the stamp of the delete (epoch ms). */
+  deleted?: Array<{ sessionId: string; stamp: number }>;
 }
 
 /**
@@ -74,6 +104,8 @@ export class SessionGroupStorage {
    * with many session groups.
    */
   private static readonly LOAD_ALL_CONCURRENCY = 20;
+  /** Chat heads read at once in one v3 group (each then reads its parts, 4 at a time). */
+  private static readonly CHAT_READ_CONCURRENCY = 4;
 
   private s5Client: any;
   private storageManager?: StorageManager;
@@ -82,6 +114,26 @@ export class SessionGroupStorage {
   private encryptionManager?: EncryptionManager;
   private cache: Map<string, SessionGroup> = new Map();
   private hostPubKey?: string;
+  /**
+   * Every chat object this store put together from a v3 head, or saved as one, with that head (plan D21): an append to a
+   * chat trusts only the head its own object came from. Per object, so a copy memory kept over a newer stored one is
+   * never appended onto that other copy's parts.
+   */
+  private heads = new WeakMap<ChatSession, { opaque: string; chatName: string; head: ChatHead; refs: readonly unknown[] }>();
+  /**
+   * What this store last read or wrote, per group (`{opaque}`) and per chat (`{opaque}/{chat}`): a digest of the group's
+   * own fields without its stamp, and of each chat. A save writes the record whenever memory's fields differ from it,
+   * whatever the scope (so a change with no save of its own, or whose save failed, goes out with the next save), and a
+   * chat named `ifChanged` whose content is the one last seen writes nothing and reads nothing. A failed save forgets
+   * what it was writing: the next save writes it again.
+   */
+  private seen = new Map<string, string>();
+  /**
+   * Saves started, counted, and the count at which each key was last written (review round 2): a load that began before a
+   * save of a key does not record what it read for that key — the save may have written over it meanwhile.
+   */
+  private epoch = 0;
+  private touched = new Map<string, number>();
 
   /**
    * Initialize Session Group Storage
@@ -122,11 +174,150 @@ export class SessionGroupStorage {
    * @throws Error if network verification fails (when waitForNetwork is true)
    */
   async save(group: SessionGroup, options: SessionGroupSaveOptions | number = {}): Promise<void> {
-    // Under the group's lock: a move from the legacy layout never writes its older copy over this save (round 3).
-    return this.withGroupLock(group.id, () => this.saveUnlocked(group, options));
+    // Under the group's lock: a move from the legacy layout never writes its older copy over this save (round 3), and a
+    // replace reads each head it compares with, and writes over it, in one turn.
+    return this.withGroupLock(group.id, () => this.saveV3(group, typeof options === 'number' ? { timeoutMs: options } : options));
   }
 
-  /** `save` without the lock — for a caller already holding it (the move; Web Locks are not re-entrant). */
+  /**
+   * Layout v3 (storage size V2): the chats in scope (parts, then each head), the markers, then the record. Never a v2
+   * path: an old group file is read, never written (plan D18). Each chat is whole whenever its head lands; a save that
+   * stops part way leaves some chats new and some old, every one whole, and the same save again writes the rest.
+   */
+  private async saveV3(group: SessionGroup, opts: SessionGroupSaveOptions): Promise<void> {
+    const sealer = this.sealer();
+    const opaque = sealer.deriveId('group', group.id);
+    const timeoutMs = opts.timeoutMs ?? 15000;
+    const chats = group.chatSessionsData ?? {};
+    const scope: SessionGroupSaveScope = opts.scope ?? { record: true, chats: Object.keys(chats).map((sessionId) => ({ sessionId })) };
+    const missing = (scope.chats ?? []).filter((c) => !Object.prototype.hasOwnProperty.call(chats, c.sessionId) || !chats[c.sessionId]);
+    if (missing.length) {
+      throw new SDKError(`A save names chats the group does not hold: ${missing.map((c) => c.sessionId).join(', ')}`,
+        'SESSION_GROUP_SCOPE_INVALID', { sessionIds: missing.map((c) => c.sessionId), retryable: false });
+    }
+    // What is written is taken now: a change the caller makes during the awaits below goes out with the next save.
+    const snaps = (scope.chats ?? []).map((c) => ({ ...c, chat: chats[c.sessionId], items: (chats[c.sessionId].messages ?? []).slice() }));
+    // Every message in scope that is not already stored is checked before anything is uploaded: only what no upload
+    // can carry is refused here.
+    for (const c of snaps) checkItems(c.items.slice(this.storedPrefix(opaque, sealer, group.id, c.chat, c.items)), 'a session group chat', STORE_ITEM_MAX_BYTES);
+    // Marked when the save begins AND when it ends (review round 3): a load that overlaps any part of it does not record
+    // what it read for these keys.
+    const keys = [opaque, ...[...snaps.map((c) => c.sessionId), ...(scope.deleted ?? []).map((d) => d.sessionId)]
+      .map((id) => `${opaque}/${chatNameOf(sealer, group.id, id)}`)];
+    const mark = () => { const e = ++this.epoch; for (const k of keys) this.touched.set(k, e); };
+    mark();
+    const stamp = new Date(group.updatedAt).getTime();
+    const fields = fieldsDigest(group);
+    const record = sealRecord(sealer, group);
+    const written: string[] = [];
+    try {
+      for (const c of snaps) {
+        if (await this.saveChat(opaque, group.id, c.chat, c.items, !!c.append, !!c.ifChanged, stamp, timeoutMs)) written.push(chatNameOf(sealer, group.id, c.sessionId));
+      }
+      for (const d of scope.deleted ?? []) {
+        const chatName = chatNameOf(sealer, group.id, d.sessionId);
+        this.seen.delete(`${opaque}/${chatName}`);
+        await this.writeChat(opaque, group.id, d.sessionId, [], chatHeadRecord(group.id, d.sessionId, stamp, undefined, d.stamp), undefined, timeoutMs);
+        written.push(chatName);
+      }
+      if (scope.record || this.seen.get(opaque) !== fields) {
+        await this.putV3(recordPathOf(sealer, opaque), record, timeoutMs);
+        this.seen.set(opaque, fields);
+        written.push(RECORD_NAME);
+      }
+      this.cache.set(group.id, group);
+      if ((opts.waitForNetwork ?? true) && written.length) await this.verifyV3(opaque, written, timeoutMs);
+    } catch (error) {
+      this.seen.delete(opaque);
+      for (const c of snaps) this.seen.delete(`${opaque}/${chatNameOf(sealer, group.id, c.sessionId)}`);
+      throw error;
+    } finally {
+      mark();
+    }
+  }
+
+  /**
+   * Remember what a load put together: the group's fields and each chat, as storage held them when the load began
+   * (`since`, the save count then). A key a save has written since is left as that save left it.
+   */
+  private remember(group: SessionGroup, since: number): void {
+    const opaque = this.sealer().deriveId('group', group.id);
+    const fresh = (key: string) => (this.touched.get(key) ?? 0) <= since;
+    if (fresh(opaque)) this.seen.set(opaque, fieldsDigest(group));
+    for (const chat of Object.values(group.chatSessionsData ?? {})) {
+      const key = chat && typeof chat === 'object' ? `${opaque}/${chatNameOf(this.sealer(), group.id, chat.sessionId)}` : undefined;
+      if (key && fresh(key)) this.seen.set(key, chatDigest(chat, chat.messages ?? []));
+    }
+  }
+
+  /** How many of `items` are the very objects this chat's tracked head was built from (stored already, unchanged). */
+  private storedPrefix(opaque: string, sealer: StorageSealer, groupId: string, chat: ChatSession, items: readonly unknown[]): number {
+    const own = this.heads.get(chat);
+    if (!own || own.opaque !== opaque || own.chatName !== chatNameOf(sealer, groupId, chat.sessionId)) return 0;
+    let n = 0;
+    while (n < own.refs.length && n < items.length && items[n] === own.refs[n]) n++;
+    return n;
+  }
+
+  /**
+   * One chat: an append onto the head its own object came from, else a replace compared with the head as it is now.
+   * @returns whether anything was written
+   */
+  private async saveChat(opaque: string, groupId: string, chat: ChatSession, items: unknown[], append: boolean, ifChanged: boolean,
+    stamp: number, timeoutMs: number): Promise<boolean> {
+    const chatName = chatNameOf(this.sealer(), groupId, chat.sessionId);
+    const key = `${opaque}/${chatName}`;
+    const own = this.heads.get(chat);
+    // D21: compared with the head this very object came from (no read), never with another copy's.
+    const trusted = append && own?.opaque === opaque && own.chatName === chatName ? own.head : undefined;
+    // Every save compares all of the chat (review round 2): an "append" is a replace compared with the head this object
+    // came from, not read again, so a message changed in place before it is uploaded with it, never kept stale. So the
+    // store can vouch, after any save, that it holds what it was given.
+    const digest = chatDigest(chat, items);
+    if (ifChanged && this.seen.get(key) === digest) return false;
+    const record = chatHeadRecord(groupId, chat.sessionId, stamp, chat);
+    const { head, wrote } = await this.writeChat(opaque, groupId, chat.sessionId, items, record, trusted, timeoutMs);
+    this.heads.set(chat, { opaque, chatName, head, refs: items });
+    this.seen.set(key, digest);
+    return wrote;
+  }
+
+  /** Write one chat's sequence over `trusted` (the head its object came from: no read) or over its head read fresh now. */
+  private async writeChat(opaque: string, groupId: string, sessionId: string, items: unknown[], record: ChatHeadRecord,
+    trusted: ChatHead | undefined, timeoutMs: number): Promise<{ head: ChatHead; wrote: boolean }> {
+    const sealer = this.sealer();
+    const chatName = chatNameOf(sealer, groupId, sessionId);
+    const path = chatPathOf(sealer, opaque, chatName);
+    const spec = chatSpecOf(sealer, opaque, chatName);
+    let base = trusted;
+    if (!base) {
+      const bytes = await this.readBytes(path);
+      base = bytes && checkChatHead(sealer, opaque, chatName, openHead<ChatHeadRecord>(spec, bytes));
+    }
+    // The group's stamp alone moving is no change to a chat: an unchanged chat passed in a whole group writes nothing.
+    const sameRecord = (a: ChatHeadRecord, b: ChatHeadRecord) => sameCbor({ ...a, groupUpdatedAt: 0 }, { ...b, groupUpdatedAt: 0 });
+    // Never the block's append: its earlier parts are kept by digest, so an edit in place cannot be missed.
+    const head = await writeSequence(spec, this.chatStore(path, timeoutMs), { base, items, record, sameRecord });
+    return { head, wrote: head !== base };
+  }
+
+  /** Every name just written is in the group's directory, read fresh. */
+  private async verifyV3(opaque: string, names: string[], timeoutMs: number): Promise<void> {
+    const listed = new Set(((await this.listEntries(groupDirOf(this.sealer(), opaque), timeoutMs)) ?? []).map((e) => e.name));
+    const absent = names.filter((n) => !listed.has(n));
+    if (absent.length) {
+      throw new SDKError(`Session group save could not be verified: ${absent.length} file(s) not in its directory`, 'S5_IO_ERROR',
+        { op: 'verify', absent, retryable: true });
+    }
+  }
+
+  /** One sealed file put at a v3 path (never a v2 one), its failure typed. */
+  private async putV3(path: string, sealed: Uint8Array, timeoutMs: number): Promise<void> {
+    this.storageManager?.getS5Client();
+    await this.putWithRevisionRetry(path, sealed, timeoutMs).catch((err) => { rethrowDisposal(err); throw ioFailure('put', path, err); });
+  }
+
+  /** `save` of layout v2 without the lock: only the move of a pre-1.39.24 file writes v2 (`reconcileLegacy`). */
   private async saveUnlocked(group: SessionGroup, options: SessionGroupSaveOptions | number = {}): Promise<void> {
     // Support legacy signature: save(group, timeoutMs)
     const opts: SessionGroupSaveOptions = typeof options === 'number'
@@ -306,6 +497,7 @@ export class SessionGroupStorage {
    * @throws Error if a legacy group cannot be decrypted, or its move cannot be verified
    */
   async load(groupId: string, timeoutMs: number = 15000): Promise<SessionGroup> {
+    const since = this.epoch;
     // Check cache first
     if (this.cache.has(groupId)) {
       console.log(`[SessionGroupStorage] ⚡ Session group loaded from cache: ${groupId}`);
@@ -313,11 +505,94 @@ export class SessionGroupStorage {
     }
 
     const sealed = await this.readSealed(groupId, false);
-    const group = await this.reconcileLegacy(groupId, sealed, timeoutMs);
+    const old = await this.reconcileLegacy(groupId, sealed, timeoutMs);
+    const group = this.lay(old, await this.readV3(this.sealer().deriveId('group', groupId), timeoutMs));
     if (!group) {
       throw new Error(`Session group not found: ${groupId}`);
     }
+    this.cache.set(groupId, group);
+    this.remember(group, since);
     return group;
+  }
+
+  /** A group from its old (v2) file, read-only, with its v3 pieces laid over it by the stamps (plan §4.1). */
+  private lay(old: SessionGroup | undefined, pieces: V3Pieces | undefined): SessionGroup | undefined {
+    return layOver(old, pieces);
+  }
+
+  /**
+   * A v3 group directory read and opened: its record and every chat head, each live chat with its messages. Undefined
+   * when there is no directory. Any failure rejects: a group is put together whole or not at all (plan §2.2).
+   */
+  private async readV3(opaque: string, timeoutMs: number): Promise<V3Pieces | undefined> {
+    const sealer = this.sealer();
+    const entries = await this.listEntries(groupDirOf(sealer, opaque), timeoutMs);
+    if (!entries) return undefined;
+    const names = entries.filter((e) => e.type === 'file').map((e) => e.name);
+    const recordBytes = names.includes(RECORD_NAME) ? await this.readBytes(recordPathOf(sealer, opaque)) : undefined;
+    const chats = await mapWithConcurrency(names.filter((n) => /^[0-9a-f]{32}$/.test(n)), SessionGroupStorage.CHAT_READ_CONCURRENCY,
+      async (chatName) => {
+        const bytes = await this.readBytes(chatPathOf(sealer, opaque, chatName));
+        if (!bytes) return null;
+        const spec = chatSpecOf(sealer, opaque, chatName);
+        const head = checkChatHead(sealer, opaque, chatName, openHead<ChatHeadRecord>(spec, bytes));
+        if (head.record.deleted !== undefined) return { head };
+        const chat = { ...head.record.chat!, messages: await readItems(spec, this.chatStore(), head) } as ChatSession;
+        this.heads.set(chat, { opaque, chatName, head, refs: chat.messages.slice() });
+        return { head, chat };
+      });
+    return { record: recordBytes && openRecord(sealer, opaque, recordBytes), chats: chats.filter((c) => c !== null) };
+  }
+
+  /** The block's storage for one chat: parts with no path, read by hash; its head at `path`. */
+  private chatStore(path = '', timeoutMs = 15000): SequenceStore {
+    const io = new SealedIO(this.s5Client, (b) => this.sealer().isSealed(b));
+    return {
+      // A part is never absent (a head names it), so a failure is transient or real: tried 3 times while retryable.
+      downloadPart: async (hash) => {
+        for (let attempt = 1; ; attempt++) {
+          try {
+            return await io.readHash(hash);
+          } catch (error) {
+            rethrowDisposal(error);
+            if (attempt >= 3 || !retryableOf(error)) throw error;
+            await new Promise((r) => setTimeout(r, 200 * attempt));
+          }
+        }
+      },
+      uploadPart: async (sealed) => {
+        const client = this.storageManager!.getS5Client();   // refuses after a disposal
+        const r = await client.fs.uploadBlobWithoutEncryption(new Blob([sealed as unknown as BlobPart]))
+          .catch((err: unknown) => { throw ioFailure('upload', 'a chat part', err); });
+        return bytesToHex(r.hash);
+      },
+      writeHead: (sealed) => this.putV3(path, sealed, timeoutMs),
+    };
+  }
+
+  /** A sealed file's bytes, fresh; undefined when it is not there. */
+  private async readBytes(path: string): Promise<Uint8Array | undefined> {
+    const value = await this.read(path, path, true);
+    if (value === undefined) return undefined;
+    if (!ArrayBuffer.isView(value)) {
+      throw new SDKError(`Session group file ${path} is not sealed`, 'SEALED_OPEN_FAILED', { reason: 'not a sealed envelope', retryable: false });
+    }
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+
+  /** The opaque ids of every v3 group directory of this identity. */
+  private async listV3Groups(timeoutMs: number): Promise<string[]> {
+    const root = v3RootOf(this.sealer());
+    const shards = ((await this.listEntries(root, timeoutMs)) ?? []).filter((e) => e.type === 'directory');
+    const inShards = await mapWithConcurrency(shards, SessionGroupStorage.LOAD_ALL_CONCURRENCY,
+      async (shard) => ((await this.listEntries(`${root}/${shard.name}`, timeoutMs)) ?? []).filter((e) => e.type === 'directory').map((e) => e.name));
+    return inShards.flat();
+  }
+
+  /** A fresh listing under a timeout; undefined when the directory is not there. */
+  private async listEntries(dir: string, timeoutMs: number): Promise<ListEntry[] | undefined> {
+    const io = new SealedIO(this.s5Client, (b) => this.sealer().isSealed(b));
+    return withTimeout(io.list(dir), timeoutMs, `S5 directory listing timed out after ${timeoutMs}ms - S5 connection may be stale`);
   }
 
   /** The sealed copy of a group, opened; undefined when there is none. */
@@ -412,25 +687,34 @@ export class SessionGroupStorage {
    * @throws Error if a directory read fails or times out (an absent directory is empty)
    */
   async loadAll(timeoutMs: number = 30000): Promise<SessionGroup[]> {
+    const since = this.epoch;
     const sealer = this.sealer();
 
-    const [sealedEntries, legacyEntries] = await Promise.all([
+    const [sealedEntries, legacyEntries, v3Groups] = await Promise.all([
       this.listFiles(this.sealedDir(), timeoutMs),
       this.listFiles(this.buildDirPath(), timeoutMs),
+      this.listV3Groups(timeoutMs),
     ]);
+    const v2 = new Set(sealedEntries);
+    const v3 = new Set(v3Groups);
+    const oldById = new Map<string, SessionGroup>();
+    const piecesOf = new Map<string, V3Pieces | undefined>();
 
-    // Each load is an independent S5 fetch + open; bounded concurrency keeps the cold path at
+    // Each group is independent S5 fetches + opens; bounded concurrency keeps the cold path at
     // ~ceil(N/20) * single-load-time instead of N * single-load-time.
     const sealedGroups = await mapWithConcurrency(
-      sealedEntries,
+      [...new Set([...sealedEntries, ...v3Groups])],
       SessionGroupStorage.LOAD_ALL_CONCURRENCY,
       async (opaqueId) => {
         try {
-          const value = await this.read(this.sealedPath(opaqueId), opaqueId);
-          if (value === undefined) return null; // deleted between the listing and the read
-          const group = SessionGroupStorage.openSealed(sealer, value, opaqueId);
-          this.cache.set(group.id, group);
-          return group;
+          const value = v2.has(opaqueId) ? await this.read(this.sealedPath(opaqueId), opaqueId) : undefined;
+          const old = value === undefined ? undefined : SessionGroupStorage.openSealed(sealer, value, opaqueId);
+          const pieces = v3.has(opaqueId) ? await this.readV3(opaqueId, timeoutMs) : undefined;
+          if (old) oldById.set(old.id, old);
+          piecesOf.set(opaqueId, pieces);
+          const group = this.lay(old, pieces);
+          if (group) { this.cache.set(group.id, group); this.remember(group, since); }
+          return group ?? null;
         } catch (error: any) {
           rethrowDisposal(error); // a sign-out is never "this group is unreadable" (§28 II3)
           SessionGroupStorage.reportUnreadable(`sealed session group file ${opaqueId}`, error);
@@ -451,7 +735,11 @@ export class SessionGroupStorage {
       SessionGroupStorage.LOAD_ALL_CONCURRENCY,
       async (groupId) => {
         try {
-          return (await this.reconcileLegacy(groupId, byId.get(groupId), 15000)) ?? null;
+          const old = await this.reconcileLegacy(groupId, oldById.get(groupId), 15000);
+          const opaqueId = sealer.deriveId('group', groupId);
+          const group = this.lay(old, piecesOf.has(opaqueId) ? piecesOf.get(opaqueId) : await this.readV3(opaqueId, timeoutMs));
+          if (group) { this.cache.set(groupId, group); this.remember(group, since); }
+          return group ?? null;
         } catch (error: any) {
           rethrowDisposal(error); // a sign-out is never "this group is unreadable" (§28 II3)
           SessionGroupStorage.reportUnreadable(`legacy session group ${groupId}`, error);
@@ -468,7 +756,7 @@ export class SessionGroupStorage {
   }
 
   /**
-   * Delete session group from S5 (both layouts) and cache (hard delete)
+   * Delete session group from S5 (every layout: legacy, v2, v3) and cache (hard delete). The manager never calls it.
    *
    * @param groupId - Session group ID to delete
    * @throws Error if S5 delete fails
@@ -480,7 +768,12 @@ export class SessionGroupStorage {
     await this.withGroupLock(groupId, async () => {
       await this.deleteFile(this.buildLegacyPath(groupId), groupId);
       await this.deleteFile(this.sealedPath(opaqueId), groupId);
+      // The v3 directory last, its record after every head: a delete that stops part way leaves the group whole or gone
+      // to a reader (no record and no old file, no group), and a second delete finishes it.
+      await new SealedIO(this.s5Client, (b) => this.sealer().isSealed(b)).deleteTree(groupDirOf(this.sealer(), opaqueId), { last: [RECORD_NAME] });
     });
+    // Nothing of it is stored now: a later save of the group writes everything again.
+    for (const key of [...this.seen.keys()]) if (key === opaqueId || key.startsWith(`${opaqueId}/`)) this.seen.delete(key);
 
     // Remove from cache
     this.cache.delete(groupId);
@@ -499,7 +792,7 @@ export class SessionGroupStorage {
     }
 
     const opaqueId = this.sealer().deriveId('group', groupId);
-    for (const path of [this.sealedPath(opaqueId), this.buildLegacyPath(groupId)]) {
+    for (const path of [this.sealedPath(opaqueId), this.buildLegacyPath(groupId), recordPathOf(this.sealer(), opaqueId)]) {
       try {
         if (await this.s5Client.fs.getMetadata(path)) return true;
       } catch (error) {
@@ -665,6 +958,21 @@ function reviveDates(group: SessionGroup): SessionGroup {
   group.createdAt = new Date(group.createdAt);
   group.updatedAt = new Date(group.updatedAt);
   return group;
+}
+
+const sameCbor = (a: unknown, b: unknown) => bytesToHex(cborBytes(a)) === bytesToHex(cborBytes(b));
+const digestOf = (value: unknown) => bytesToHex(sha256(cborBytes(value)));
+/** The group's own fields as its record holds them, keys in order, without the stamp (a stamp alone is no change). */
+function fieldsDigest(group: SessionGroup): string {
+  const { chatSessionsData: _chats, updatedAt: _stamp, ...fields } = group;
+  const bare = (group.chatSessions ?? []).filter((id) => !Object.prototype.hasOwnProperty.call(group.chatSessionsData ?? {}, id));
+  const all: Record<string, unknown> = { ...fields, chatSessions: bare };
+  return digestOf(Object.keys(all).sort().map((k) => [k, all[k]]));
+}
+/** A chat's content, its fields in key order and then its messages. */
+function chatDigest(chat: ChatSession, items: readonly unknown[]): string {
+  const fields = chat as unknown as Record<string, unknown>;
+  return digestOf([Object.keys(fields).filter((k) => k !== 'messages').sort().map((k) => [k, fields[k]]), items]);
 }
 
 /** `promise`, or a rejection with `message` after `timeoutMs` (the timer is cleared either way). */

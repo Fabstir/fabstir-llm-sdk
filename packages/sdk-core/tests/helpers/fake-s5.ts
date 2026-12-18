@@ -18,7 +18,7 @@ import { blake3 } from '@noble/hashes/blake3';
 type FileEntry = { type: 'file'; hash: string; size: number; mediaType: string };
 type Entry = FileEntry | { type: 'directory' };
 type Dir = Map<string, Entry>;
-type Op = 'put' | 'get' | 'getMetadata' | 'list' | 'delete' | 'download';
+type Op = 'put' | 'get' | 'getMetadata' | 'list' | 'delete' | 'download' | 'upload';
 type ReadOptions = { fresh?: boolean };
 
 /** fs5.js:20-60 — extension wins over the data-type default. Subset used by the tests. */
@@ -63,6 +63,11 @@ export class S5DirectoryLoadError extends Error {
   }
 }
 
+/** S5 node v0.14.1 `uploadRawFile` (plan P1): `data.length > 32 * 1024 * 1024` is refused; exactly 32 MiB passes. */
+export const PORTAL_UPLOAD_LIMIT = 32 * 1024 * 1024;
+/** identity/api.js:311-380 (plan S2): any failed upload, a refusal included, comes out as this one message. */
+export const S5_UPLOAD_FAILED = 'Failed to upload blob with 3 tries for each available portal';
+
 export const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const unhex = (h: string) => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
 const norm = (p: string) => p.split('/').filter(Boolean).join('/');
@@ -85,10 +90,12 @@ export class FakeS5Network {
   readonly dirs = new Map<string, Dir>([['', new Map<string, Entry>([['home', { type: 'directory' }]])], ['home', new Map()]]);
   /** Every file write, in order, with the exact stored bytes — scanned by the confidentiality tests. */
   readonly writes: Array<{ path: string; bytes: Uint8Array }> = [];
+  /** Every blob uploaded with no path (`uploadBlobWithoutEncryption`), in order, with its BLAKE3 hash (hex). */
+  readonly uploads: Array<{ hash: string; bytes: Uint8Array }> = [];
   now = 0;
   /** Real (macrotask) delay per fs operation, so concurrent callers genuinely interleave. */
   latencyMs = 0;
-  private faults: Array<{ op: Op; match: (p: string) => boolean; make: (p: string) => Error; times: number }> = [];
+  private faults: Array<{ op: Op; match: (p: string) => boolean; make: (p: string) => Error; times: number; after?: boolean }> = [];
   private readonly misses = new Map<string, number>();
 
   advance(ms: number): void { this.now += ms; }
@@ -99,6 +106,12 @@ export class FakeS5Network {
     const make = (p: string) => kind === 'dir404' ? new S5DirectoryLoadError('blob-unavailable', p)
       : kind === 'network' ? new Error('WebSocket connection closed') : kind;
     this.faults.push({ op, match, make, times });
+  }
+
+  /** Like `fail`, but the operation lands first and then throws (a write that reached the portal, then a lost answer). */
+  failAfterLanding(op: 'put' | 'upload', path: string | RegExp, kind: 'network' | Error, times = 1): void {
+    this.fail(op, path, kind, times);
+    this.faults[this.faults.length - 1].after = true;
   }
 
   /**
@@ -123,8 +136,8 @@ export class FakeS5Network {
     if (this.latencyMs > 0) await new Promise((r) => setTimeout(r, this.latencyMs));
   }
 
-  fault(op: Op, path: string): void {
-    const f = this.faults.find((x) => x.op === op && x.times > 0 && x.match(path));
+  fault(op: Op, path: string, after = false): void {
+    const f = this.faults.find((x) => x.op === op && x.times > 0 && !!x.after === after && x.match(path));
     if (!f) return;
     f.times -= 1;
     throw f.make(path);
@@ -243,11 +256,29 @@ export class FakeS5Tab {
       else { bytes = new Uint8Array(encode(data ?? '')); def = 'application/cbor'; }
       const ext = nameOf(path).includes('.') ? nameOf(path).split('.').pop()!.toLowerCase() : '';
       const mediaType = options?.mediaType ?? MEDIA_BY_EXT[ext] ?? def;
+      if (bytes.length > PORTAL_UPLOAD_LIMIT) throw new Error(S5_UPLOAD_FAILED);
       const hash = hex(blake3(bytes));
       // The blob is uploaded before the directory transaction: a refused write's bytes still reached the portal.
       this.net.blobs.set(hash, bytes);
       this.net.writes.push({ path, bytes: new Uint8Array(bytes) });
       this.write(parentOf(path), (d) => { d.set(nameOf(path), { type: 'file', hash, size: bytes.length, mediaType }); return true; }, true);
+      this.net.fault('put', path, true);
+    },
+
+    /**
+     * fs5.js:768-774 — one upload of the blob, no path and no directory: `{ hash }` is the 32-byte BLAKE3 hash (the
+     * multihash prefix removed), `size` the blob's. Over the portal's limit: s5js's one error (P1, S2), nothing stored.
+     */
+    uploadBlobWithoutEncryption: async (blob: Blob): Promise<{ hash: Uint8Array; size: number }> => {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      await this.net.tick();
+      const hash = hex(blake3(bytes));
+      this.net.fault('upload', hash);
+      if (bytes.length > PORTAL_UPLOAD_LIMIT) throw new Error(S5_UPLOAD_FAILED);
+      this.net.blobs.set(hash, bytes);
+      this.net.uploads.push({ hash, bytes: new Uint8Array(bytes) });
+      this.net.fault('upload', hash, true);
+      return { hash: unhex(hash), size: bytes.length };
     },
 
     /** fs5.js `get` (:206) — binary media types return bytes; otherwise CBOR → JSON → strict UTF-8 → bytes. */

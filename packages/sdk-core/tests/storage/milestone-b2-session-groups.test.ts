@@ -20,6 +20,8 @@ import { SDK_CAPABILITIES } from '../../src/capabilities';
 import { FakeS5Network, FakeS5Tab } from '../helpers/fake-s5';
 import { SEED, ADDR, sealer, encryptionManager as em } from '../helpers/sealed-fixtures';
 import type { SessionGroup } from '../../src/types/session-groups.types';
+import { oldSdkSave } from '../helpers/old-sdk-groups';
+import { recordPathOf, recordContext } from '../../src/storage/session-group-layout';
 
 /** One directory per identity on the seed (1.39.24 review): `v2/{deriveId('owner','storage')}/{deriveId('group', id)}`. */
 const V2 = `home/session-groups/v2/${sealer().deriveId('owner', 'storage')}`;
@@ -27,6 +29,9 @@ const legacyPath = (id: string) => `home/session-groups/${ADDR}/${id}.json`;
 const opaque = (id: string) => sealer().deriveId('group', id);
 const v2Path = (id: string) => `${V2}/${opaque(id)}`;
 const FAST = { waitForNetwork: true, verifyRetries: 1, verifyRetryDelayMs: 1 };
+/** 1.39.56: a save writes layout v3; v2 is written only by an old SDK (here), or by the move of a pre-1.39.24 file. */
+const v3Record = (id: string) => recordPathOf(sealer(), opaque(id));
+const saveOld = (g: SessionGroup) => oldSdkSave(tab.fs, sealer(), g);
 
 function group(id: string, name = `Group ${id}`): SessionGroup {
   return {
@@ -67,15 +72,15 @@ describe('save — the new layout', () => {
   test('the path holds no address and no group id', async () => {
     await storage.save(group('sg-alpha'), FAST);
     const files = net.filePaths();
-    expect(files).toEqual([v2Path('sg-alpha')]);
+    expect(files).toEqual([v3Record('sg-alpha')]);
     for (const p of files) {
       expect(p.toLowerCase()).not.toContain(ADDR.toLowerCase());
       expect(p).not.toContain('sg-alpha');
-      expect(p).toMatch(/^home\/session-groups\/v2\/[0-9a-f]{32}\/[0-9a-f]{32}$/);
+      expect(p).toMatch(/^home\/session-groups\/v3\/[0-9a-f]{32}\/[0-9a-f]{2}\/[0-9a-f]{32}\/record$/);
     }
   });
 
-  test('the bytes on S5 are sealed under group/v1/{opaqueId}, octet-stream, and carry nothing in the clear', async () => {
+  test('the bytes on S5 are sealed (1.39.56: the v3 record, under group/v3/{opaqueId}/record), octet-stream, and carry nothing in the clear', async () => {
     await storage.save(group('sg-alpha', 'Quarterly Board Pack'), FAST);
     const writes = net.writes.filter((w) => w.path.startsWith('home/session-groups'));
     expect(writes.length).toBeGreaterThan(0);
@@ -85,10 +90,10 @@ describe('save — the new layout', () => {
       const s = text.decode(w.bytes);
       for (const leak of ['sg-alpha', 'Quarterly Board Pack', 'secret plans', ADDR, ADDR.toLowerCase()]) expect(s).not.toContain(leak);
     }
-    const meta = await tab.fs.getMetadata(v2Path('sg-alpha'));
+    const meta = await tab.fs.getMetadata(v3Record('sg-alpha'));
     expect(meta).toMatchObject({ mediaType: 'application/octet-stream' });
-    const opened = sealer().open(writes[0].bytes, `group/v1/${opaque('sg-alpha')}`);
-    expect(opened).toMatchObject({ kind: 'cbor', value: { id: 'sg-alpha', name: 'Quarterly Board Pack' } });
+    const opened = sealer().open(writes[0].bytes, recordContext(opaque('sg-alpha')));
+    expect(opened).toMatchObject({ kind: 'cbor', value: { v: 1, group: { id: 'sg-alpha', name: 'Quarterly Board Pack' } } });
   });
 
   test('a write that names nothing in the legacy directory: no legacy file is ever written', async () => {
@@ -118,7 +123,7 @@ describe('load / loadAll find v2 groups', () => {
   });
 
   test('a v2 file under another group id (swapped) fails to open: SEALED_OPEN_FAILED, not the other group', async () => {
-    await storage.save(group('sg-1'), FAST);
+    await saveOld(group('sg-1'));
     const bytes = net.writes.find((w) => w.path === v2Path('sg-1'))!.bytes;
     await tab.fs.put(v2Path('sg-2'), bytes, { mediaType: 'application/octet-stream' });
     await expect(fresh().load('sg-2')).rejects.toMatchObject({ code: 'SEALED_OPEN_FAILED' });
@@ -158,7 +163,7 @@ describe('legacy groups are read, migrated, and their legacy file deleted', () =
 
 describe('the union is de-duplicated by group id, v2 winning', () => {
   test('a group in both layouts: the v2 copy is returned once, and the legacy leftover is removed', async () => {
-    await storage.save(group('sg-1', 'New Name'), FAST);
+    await saveOld(group('sg-1', 'New Name'));
     await writeLegacy(group('sg-1', 'Old Name'));
     await writeLegacy(group('sg-2', 'Only Legacy'));
     const all = await fresh().loadAll();
@@ -167,7 +172,7 @@ describe('the union is de-duplicated by group id, v2 winning', () => {
   });
 
   test('load of a group in both layouts returns v2', async () => {
-    await storage.save(group('sg-1', 'New Name'), FAST);
+    await saveOld(group('sg-1', 'New Name'));
     await writeLegacy(group('sg-1', 'Old Name'));
     expect((await fresh().load('sg-1')).name).toBe('New Name');
   });
@@ -192,7 +197,7 @@ describe('review fixes (1.39.24): identities on one seed, and moves that race', 
   });
 
   test('loadAll: a legacy copy newer than the sealed one (an older SDK edited it after the move) is adopted, not deleted', async () => {
-    await storage.save(at(group('sg-1', 'Moved'), '2026-03-01T00:00:00Z'), FAST);
+    await saveOld(at(group('sg-1', 'Moved'), '2026-03-01T00:00:00Z'));
     await writeLegacy(at(group('sg-1', 'Edited on an old SDK'), '2026-04-01T00:00:00Z'));
     const all = await fresh().loadAll();
     expect(all.map((g) => g.name)).toEqual(['Edited on an old SDK']);
@@ -201,7 +206,7 @@ describe('review fixes (1.39.24): identities on one seed, and moves that race', 
   });
 
   test('load: the newer legacy copy is adopted too', async () => {
-    await storage.save(at(group('sg-1', 'Moved'), '2026-03-01T00:00:00Z'), FAST);
+    await saveOld(at(group('sg-1', 'Moved'), '2026-03-01T00:00:00Z'));
     await writeLegacy(at(group('sg-1', 'Edited on an old SDK'), '2026-04-01T00:00:00Z'));
     // The sealed copy opens, but load still looks for a newer legacy copy before answering
     expect((await fresh().load('sg-1')).name).toBe('Edited on an old SDK');
@@ -293,7 +298,7 @@ describe('delete and exists cover both layouts', () => {
   });
 
   test('delete removes the legacy copy first: a failed second delete cannot bring the group back (round 2)', async () => {
-    await storage.save(group('sg-1'), FAST);
+    await saveOld(group('sg-1'));
     await writeLegacy(group('sg-1'));
     const s = sm(tab);
     const real = s.deleteWithRetry.bind(s);
@@ -306,7 +311,7 @@ describe('delete and exists cover both layouts', () => {
   });
 
   test('delete removes the group at both paths', async () => {
-    await storage.save(group('sg-1'), FAST);
+    await saveOld(group('sg-1'));
     await writeLegacy(group('sg-1'));
     await writeLegacy(group('sg-2'));
     await storage.delete('sg-1');

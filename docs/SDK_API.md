@@ -4637,7 +4637,7 @@ it on. Check `SDK_CAPABILITIES` before relying on it.
 | RAG databases: manifests, vector chunks, document bodies | `home/rag/v1/{dbId}/…` (paths carry no database name, file name or address) | yes |
 | Conversation log | `home/sessions/v2/{owner}/{id}/log` from 1.39.24 (no address, no session id; `{owner}` and `{id}` are derived from the identity). Before: `home/sessions/{address}/{sessionId}/conversation.json` | yes |
 | User settings | `home/user/v2/{owner}/settings` from 1.39.24 (before: `home/user/settings.json`, plaintext) | yes, from 1.39.24 |
-| Session groups | `home/session-groups/v2/{owner}/{id}` from 1.39.24 (before: `home/session-groups/{address}/{groupId}.json`, encrypted) | yes, from 1.39.24 |
+| Session groups | from 1.39.56: `home/session-groups/v3/{owner}/{gg}/{group}/record` and one `…/{chat}` head per chat, the messages in parts with no path ([one file per chat](#session-groups-one-file-per-chat-13956)). 1.39.24-1.39.55: `home/session-groups/v2/{owner}/{id}`, still read, never written. Before: `home/session-groups/{address}/{groupId}.json`, encrypted | yes, from 1.39.24 |
 | `storeExchange`, `updateSessionSummary`, `getRecentExchanges`, `save/loadConversationPlaintext`, `save/loadConversationEncrypted`, `loadConversationWithMetadata`, `saveHierarchy`, `loadHierarchy` | — | **removed in 1.39.24**; `store({ encrypt: false })` throws `STORAGE_PLAINTEXT_REFUSED` |
 
 **1.39.24 (Milestone B2).** Nothing is left in plaintext, and no path names the wallet or a session:
@@ -4891,10 +4891,14 @@ of these are `retryable: false`: act on the code.
   `RAG_VECTORS_INVALID`, `RAG_VECTOR_IDS_INVALID`, `RAG_FILTER_INVALID`, `STORAGE_CONVERSATION_INVALID`,
   `STORAGE_MANAGER_DISPOSED`, `SESSION_GROUP_MANAGER_DISPOSED`, `RAG_MANAGER_DISPOSED`, `AUTH_SUPERSEDED`,
   `MIGRATION_INCOMPLETE` (its causes' verdict), and the funding codes above.
+- New in 1.39.56: `STORAGE_ITEM_TOO_LARGE` (`details.bytes`, `limit`, `where`; not retryable) and
+  `SESSION_GROUP_SCOPE_INVALID` (a `SessionGroupStorage.save` scope that names a chat the group does not hold; not
+  retryable). A failed `addMessage` save keeps its own code and gains `details.kept: true`.
 
 ### Session groups: memory first (1.39.25)
 
-`SessionGroupManager` keeps every group it has loaded in memory and saves the whole group on each change. Until 1.39.24
+`SessionGroupManager` keeps every group it has loaded in memory and saves it on each change (from 1.39.56, only what
+changed: see [one file per chat](#session-groups-one-file-per-chat-13956)). Until 1.39.24
 a list could put an older stored copy over newer memory, and the next save wrote it back. From 1.39.25
 (`SDK_CAPABILITIES.sessionGroupMemoryFirst`):
 
@@ -4936,7 +4940,8 @@ const session = await sessionGroupManager.updateChatSession(groupId, sessionId, 
   same change twice.
 - It returns the manager's own chat object.
 
-Still true: two tabs that change the same group each save the whole group, and the last save wins.
+Until 1.39.56, two tabs that changed the same group each saved the whole group, and the last save won. From 1.39.56
+each chat is saved on its own: see [one file per chat](#session-groups-one-file-per-chat-13956).
 
 **1.39.31: a failed save fails a creation.** `createSessionGroup` and `startChatSession` reject with the save's own
 error. Before 1.39.31 both logged the failure and returned as if saved.
@@ -4973,6 +4978,81 @@ milliseconds) on every change it makes to a chat: `startChatSession`, `addMessag
 
 `SessionGroupManager` is exported from the package root from 1.39.26 (`new SessionGroupManager()` works without
 storage, for tests). `SDK_CAPABILITIES.sessionGroupDeleteRestores` marks the `deleteSessionGroup` change.
+
+### Session groups: one file per chat (1.39.56)
+
+Until 1.39.55 a session group was one sealed file holding every chat, and every change, a message included, uploaded
+all of it again (5.4 MB per message for a large project, twice per exchange, and a save slower than 15 s on a slow
+uplink failed). From 1.39.56 (`SDK_CAPABILITIES.sessionGroupPerChatStorage`):
+
+- A group is stored as a small sealed **record** (its own fields) and one small sealed **head** per chat. A chat's
+  messages are in sealed **parts** of about 128 KiB that have no path: the head names them by hash. Adding a message
+  uploads one part and the head, whatever the size of the chat or the project (plus the group's record if its own
+  fields changed since, and any chat this tab holds unsaved: see below).
+- The head is the only commit point: parts are written first, the head last. A failure at any step leaves the chat as
+  it was, and the next save writes it again.
+- **Existing projects are not moved.** A project's file from 1.39.24-1.39.55 (`home/session-groups/v2/…`) is read
+  where it is, and this SDK never writes or deletes it. A chat gets its own files the first time it is changed (that
+  one save uploads the whole chat once); a chat nobody changes is read from the old file. Per piece, the later stamp
+  wins: the group's fields by `updatedAt`, a chat by the later of its `revision` and `updated`.
+- **Going back.** A page on 1.39.24-1.39.55 reads and writes only the old file. It shows each project as that SDK last
+  saved it, without what was added under 1.39.56; when 1.39.56 returns, it shows both, each piece by the later stamp.
+  A chat changed on both sides keeps the later version whole, and an old SDK's save of the whole group can undo a
+  rename made under 1.39.56 (its copy of the group's fields is stamped later). Use going back to get through a day,
+  not to run both SDKs side by side for long.
+- What the calls return is unchanged: `listSessionGroups` and `getSessionGroup` give every chat with its messages, as
+  before. The memory-first rules of 1.39.25, 1.39.26 and 1.39.31 are unchanged.
+
+Behaviour changes (`SDK_CAPABILITIES.sessionGroupSaveRejects`):
+
+- **`addMessage` rejects when its save fails.** Before, it logged the failure and resolved, so a message added after
+  a group stopped saving existed only in the open tab. The error keeps its own code (`STORAGE_OFFLINE`, `S5_IO_ERROR`,
+  …) and has `details.kept: true`: the message stays in the chat in memory and goes out with the chat's next save.
+  **Passing the same message object again does not add it twice**: the call only saves again. So retry with the same
+  arguments.
+- **`deleteChatSession` rejects when its save fails**, and the chat is put back in memory where it was. Call it
+  again to finish the delete. (Before, a second call found nothing to delete, and the chat came back after a reload.)
+- **`addMessage` refuses a message over 8 MiB** with `STORAGE_ITEM_TOO_LARGE` (`details.bytes`, `limit`, `where`; not
+  retryable) before anything changes. The limit is `STORAGE_ITEM_MAX_BYTES`, measured as the message's CBOR size
+  (about its text length). A chat already stored with a larger message keeps working. `updateChatSession` and
+  `updateSessionGroup` do not check the 8 MiB limit; a message put in that way that no upload can carry at all (just
+  under 32 MiB) makes every save of its group reject with the same code, before anything is uploaded, until it is
+  removed (1.39.55 failed every save of such a group, silently).
+- **A multi-chat `updateSessionGroup` is saved chat by chat.** If it fails part way, the call rejects, memory holds all
+  of it, and the next save writes what is missing.
+- **Passing the whole `chatSessionsData` stays cheap and safe.** A chat in it whose content is what this tab last
+  loaded or saved writes nothing and is not even read. So a project's untouched chats are not copied, and another
+  tab's newer copy of a chat you did not change is not overwritten.
+- **A change kept in memory after a failed save still goes out with the group's next save**, whatever that save is
+  for (as before): a failed create, rename, chat start, chat change or chat delete, and a chat this tab kept over an
+  older stored copy when it adopted another tab's group. A failed `deleteChatSession` may still have landed; the chat
+  is back in memory and is written again by that next save.
+- `listSessionGroups` leaves out, with a console error, a group that could not be read whole this time (a part that
+  would not download after 3 tries), as it always left out a group file that could not be read. Nothing is written or
+  deleted, and the group is there at the next list. `getSessionGroup` rejects with the retryable storage error.
+- A save that cannot see what it wrote in the group's directory afterwards now rejects `S5_IO_ERROR` ("Session group
+  save could not be verified", retryable), not the old "network persistence could not be verified" text.
+- Each save of a chat compares all of it with the chat as this tab last stored it and uploads the parts that differ,
+  so a change to an earlier message goes out with that chat's next save, `addMessage` included. Make such changes
+  through `updateChatSession` or `updateSessionGroup` (the rule since 1.39.26): the SDK cannot tell another tab that
+  you changed a message in place.
+
+Two tabs: changes to **different** chats of one group no longer undo each other. In one chat, the later save still
+wins, and each save stores a whole chat.
+
+```typescript
+try {
+  await sessionGroupManager.addMessage(groupId, sessionId, message);
+} catch (err: any) {
+  if (err.code === 'STORAGE_ITEM_TOO_LARGE') showError('This message is too large to save');
+  else if (err.details?.kept) markUnsaved(message);   // retry later with the SAME message object
+  else throw err;
+}
+```
+
+Not changed: every stored byte is sealed as before, and no path names a wallet, group, chat or title. A portal can
+now tell roughly how many chats a group has, and which group is written to; it still learns no text, name or id.
+Deleting a chat or a group removes its names, not its bytes, as before.
 
 
 ## Storage Management

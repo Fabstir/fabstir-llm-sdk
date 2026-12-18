@@ -116,7 +116,8 @@ describe('SessionGroupManager concurrent writes', () => {
         await new Promise(r => setTimeout(r, saveDelay));
         saveTimestamps.push({ start, end: Date.now() });
       });
-    await manager.addMessage('group-1', 'session-1', msg('first'));
+    // 1.39.56: a failed save rejects (plan D11); the message is kept in memory, and the lock is free for the next call
+    await expect(manager.addMessage('group-1', 'session-1', msg('first'))).rejects.toMatchObject({ details: { kept: true } });
     await manager.addMessage('group-1', 'session-1', msg('second'));
     expect(mockStorage.save).toHaveBeenCalledTimes(2);
   });

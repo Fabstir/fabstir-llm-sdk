@@ -44,7 +44,8 @@ describe('SessionGroupStorage revision retry', () => {
       'test-user-address',
       mockEncryptionManager,
       // 1.39.24: groups are sealed with the StorageManager's sealer (the write itself goes to the S5 client).
-      { getSealer: () => sealer(), withStorageLock: (_k: string, fn: () => Promise<unknown>) => fn() } as any,
+      // 1.39.56: a v3 write first asks the StorageManager for its client, so a signed-out store refuses.
+      { getSealer: () => sealer(), withStorageLock: (_k: string, fn: () => Promise<unknown>) => fn(), getS5Client: () => mockS5Client } as any,
     );
   });
 

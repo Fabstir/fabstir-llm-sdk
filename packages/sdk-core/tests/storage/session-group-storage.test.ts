@@ -11,6 +11,7 @@ import { storageSealerFromSeed, isSealedBytes, type StorageSealer } from '../../
 import { SEED } from '../helpers/sealed-fixtures';
 import type { SessionGroup } from '../../src/types/session-groups.types';
 import type { EncryptionManager } from '../../src/managers/EncryptionManager';
+import { recordPathOf, recordContext } from '../../src/storage/session-group-layout';
 
 /**
  * SessionGroupStorage Test Suite
@@ -39,6 +40,8 @@ describe('SessionGroupStorage', () => {
   const testHostPubKey = '0x03' + '1'.repeat(64); // Mock compressed public key
   const testSealer: StorageSealer = storageSealerFromSeed(SEED, testUserAddress);
   const opaqueOf = (id: string) => testSealer.deriveId('group', id);
+  /** 1.39.56: a save writes layout v3 — the group's record (and a head per chat). */
+  const recordOf = (id: string, sl: StorageSealer = testSealer) => recordPathOf(sl, sl.deriveId('group', id));
   const sealedPathOf = (id: string) => `home/session-groups/v2/${testSealer.deriveId('owner', 'storage')}/${opaqueOf(id)}`;
   const legacyPathOf = (id: string) => `home/session-groups/${testUserAddress}/${id}.json`;
   const legacyEncrypted = (data: any) => ({
@@ -68,17 +71,15 @@ describe('SessionGroupStorage', () => {
           return mockData.get(path) || null;
         }),
         list: vi.fn(async function* (path: string) {
-          // Async iterator - yield entries that match the path
-          for (const [key, value] of mockData.entries()) {
-            if (key.startsWith(path) && key !== path) {
-              const name = key.split('/').pop();
-              if (name) {
-                yield {
-                  type: 'file',
-                  name: name
-                };
-              }
-            }
+          // Async iterator over the directory's own entries, as s5js lists them: its files, and a directory for each
+          // deeper path (1.39.56: layout v3 nests groups two directories down).
+          const seen = new Set<string>();
+          for (const key of mockData.keys()) {
+            if (!key.startsWith(`${path}/`)) continue;
+            const [name, ...deeper] = key.slice(path.length + 1).split('/');
+            if (!name || seen.has(name)) continue;
+            seen.add(name);
+            yield { type: deeper.length ? 'directory' : 'file', name };
           }
         }),
         delete: vi.fn(async (path: string) => {
@@ -148,7 +149,7 @@ describe('SessionGroupStorage', () => {
       // One file per group, at a path that names neither the wallet nor the group
       expect(mockS5Client.fs.put).toHaveBeenCalled();
       const putCall = mockS5Client.fs.put.mock.calls[0];
-      expect(putCall[0]).toBe(sealedPathOf('sg-123'));
+      expect(putCall[0]).toBe(recordOf('sg-123'));
       expect(putCall[0]).not.toContain(testUserAddress);
       expect(putCall[0]).not.toContain('sg-123');
       expect(isSealedBytes(putCall[1])).toBe(true);
@@ -378,9 +379,9 @@ describe('SessionGroupStorage', () => {
         expect(asText).not.toContain(clear);
       }
       // It opens only under its own context, bound to its opaque id
-      const opened = testSealer.open(writtenData, `group/v1/${opaqueOf('sg-encrypted')}`);
-      expect(opened).toMatchObject({ kind: 'cbor', value: { id: 'sg-encrypted', metadata: { secret: 'confidential' } } });
-      expect(() => testSealer.open(writtenData, `group/v1/${opaqueOf('other')}`)).toThrow();
+      const opened = testSealer.open(writtenData, recordContext(opaqueOf('sg-encrypted')));
+      expect(opened).toMatchObject({ kind: 'cbor', value: { v: 1, group: { id: 'sg-encrypted', metadata: { secret: 'confidential' } } } });
+      expect(() => testSealer.open(writtenData, recordContext(opaqueOf('other')))).toThrow();
     });
   });
 
@@ -423,7 +424,7 @@ describe('SessionGroupStorage', () => {
       // Paths name no wallet; the opaque id is keyed per address, so B's id for the same group differs (✅ correct API)
       const putCallA = mockS5Client.fs.put.mock.calls[0];
       expect(putCallA[0]).not.toContain(userA);
-      expect(putCallA[0]).toBe(`home/session-groups/v2/${storageSealerFromSeed(SEED, userA).deriveId('owner', 'storage')}/${storageSealerFromSeed(SEED, userA).deriveId('group', 'sg-userA')}`);
+      expect(putCallA[0]).toBe(recordOf('sg-userA', storageSealerFromSeed(SEED, userA)));
       expect(storageSealerFromSeed(SEED, userB).deriveId('group', 'sg-userA')).not.toBe(storageSealerFromSeed(SEED, userA).deriveId('group', 'sg-userA'));
 
       // User B cannot access User A's groups (different path)

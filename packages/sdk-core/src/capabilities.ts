@@ -228,4 +228,10 @@ export const SDK_CAPABILITIES = Object.freeze({
   /** sessionManager.joinSession (rejoin without a prompt), SessionInitInfo.settled, HostHistorySettings.sessionCloseGraceSecs
    *  (node 8.81.0 reload grace; 1.39.54). The session init no longer names a vector database (1.39.54). */
   reloadGrace: true,
+  /** Session groups in layout v3: a record and one head per chat, messages in path-less parts; a message writes one part
+   *  and one head; the 1.39.24-1.39.55 group file is read where it is and never written or deleted (1.39.56). */
+  sessionGroupPerChatStorage: true,
+  /** addMessage and deleteChatSession reject when their save fails (addMessage: details.kept, the same message object is
+   *  not added twice; deleteChatSession: the chat is put back); STORAGE_ITEM_TOO_LARGE over 8 MiB (1.39.56). */
+  sessionGroupSaveRejects: true,
 } as const);

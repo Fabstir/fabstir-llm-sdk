@@ -82,7 +82,7 @@ export function retryableOf(err: unknown): boolean {
  * own code is kept (S5_DIRECTORY_LOAD_ERROR); anything uncoded is S5_IO_ERROR. `retryable` is s5js's verdict
  * when it gives one, else true — an I/O failure (a network drop, a parent's registry miss) may pass.
  */
-function ioFailure(op: string, path: string, err: unknown): unknown {
+export function ioFailure(op: string, path: string, err: unknown): unknown {
   if (err instanceof SDKError) return err;
   const e = err as { code?: unknown; retryable?: unknown; message?: unknown } | undefined;
   const s5Code = typeof e?.code === 'string' ? e.code : undefined;

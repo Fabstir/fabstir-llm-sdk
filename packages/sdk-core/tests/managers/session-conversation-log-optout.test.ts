@@ -236,6 +236,8 @@ describe('SDK_CAPABILITIES (D22)', () => {
       conversationSummary: true,
       depositTokensLeft: true,
       reloadGrace: true,
+      sessionGroupPerChatStorage: true,
+      sessionGroupSaveRejects: true,
     });
   });
 });
