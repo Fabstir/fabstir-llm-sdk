@@ -21,6 +21,12 @@ export interface OpenAIServerDeps {
   config: ChatHandlerConfig & Pick<ImagesConfig, 'imageModel'> & Pick<ResponsesConfig, 'defaultModel'>;
   /** Optional authorize-gate; when set, gates the inference routes (5.3). */
   gate?: AuthGate;
+  /** Card mode (CK1 D29): this gate on the inference routes instead of `gate`. */
+  cardGate?: (req: any, res: any, next: () => void) => void | Promise<void>;
+  /** Run before anything else, the body parser included (CK1 D11: only local programs). */
+  before?: Array<(req: any, res: any, next: () => void) => void>;
+  /** Card mode (CK1 D30): have a session of the model ready before a streamed answer's first byte. */
+  prepare?: (model: string) => Promise<void>;
 }
 
 export class OpenAIServer {
@@ -34,11 +40,12 @@ export class OpenAIServer {
   constructor(private readonly deps: OpenAIServerDeps) {
     // One model queue for chat completions and conversation summaries: both run on the model's pooled session (0.10.4 CS1)
     const queue = new ModelQueue();
-    this.chat = new ChatCompletionsHandler({ pool: deps.pool, config: deps.config, queue });
+    this.chat = new ChatCompletionsHandler({ pool: deps.pool, config: deps.config, queue, prepare: deps.prepare });
     this.summary = new ConversationSummaryHandler({ pool: deps.pool, config: deps.config, queue });
     this.images = new ImagesHandler({ pool: deps.pool, config: deps.config });
-    this.responses = new ResponsesHandler({ pool: deps.pool, config: deps.config });
+    this.responses = new ResponsesHandler({ pool: deps.pool, config: deps.config, prepare: deps.prepare });
     this.app = express();
+    for (const m of deps.before ?? []) this.app.use(m);
     // Room for an agent's resent conversation with more images than are kept: up to 64 MB of body (about 48 MB of inline
     // images decoded) reaches dropOldestImages, which keeps the newest 10 within 20 MB (0.10.3 M1; 10 MB refused them 413
     // before that ran). A larger body is refused 413. The daemon binds loopback by default.
@@ -48,7 +55,7 @@ export class OpenAIServer {
 
   private registerRoutes(): void {
     // Gate inference routes (NOT /v1/models or the control plane) until authorized.
-    const gated = this.deps.gate ? [makeAuthGate(this.deps.gate)] : [];
+    const gated = this.deps.cardGate ? [this.deps.cardGate] : this.deps.gate ? [makeAuthGate(this.deps.gate)] : [];
     this.app.post('/v1/chat/completions', ...gated, answered('chat.completions', (req, res) => this.chat.handle(req, res)));
     this.app.post('/v1/images/generations', ...gated, answered('images', (req, res) => this.images.handle(req, res)));
     this.app.post('/v1/responses', ...gated, answered('responses', (req, res) => this.responses.handle(req, res)));

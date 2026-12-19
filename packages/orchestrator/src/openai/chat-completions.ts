@@ -40,6 +40,21 @@ export interface ChatDeps {
   config: ChatHandlerConfig;
   /** The model queue, shared with /v1/conversation/summary (0.10.4 CS1 O1). A queue of its own when not given. */
   queue?: ModelQueue;
+  /** Card mode (CK1 D30): a session of the model ready before a streamed answer starts, so a refusal has its status. */
+  prepare?: (model: string) => Promise<void>;
+}
+
+/** CK1 D30: open the model's session before a stream's first byte; a refusal is answered with its own status. True: go on. */
+export async function preparedForStream(prepare: ((model: string) => Promise<void>) | undefined, model: string, res: any, route: string): Promise<boolean> {
+  if (!prepare) return true;
+  try {
+    await prepare(model);
+    return true;
+  } catch (err) {
+    logFailure(route, model, err);
+    if (!res.headersSent) res.status(hostRefusal(err)?.status ?? 500).json({ error: failureBody(err) });
+    return false;
+  }
 }
 
 export function sendOpenAIError(res: any, status: number, type: string, message: string): void {
@@ -173,6 +188,7 @@ export class ChatCompletionsHandler {
         .then(({ tokensUsed, finishReason, outcome }) => ({ tokensUsed, inputTokens, finishReason, outcome }));
 
     if (body.stream === true) {
+      if (!(await preparedForStream(this.deps.prepare, model, res, 'chat.completions (stream)'))) return;
       if (tools) {
         const parser = new ToolCallParser(tools);
         const state = { toolCallIndex: 0, hasToolUse: false };

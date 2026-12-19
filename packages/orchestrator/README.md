@@ -92,6 +92,119 @@ Contract addresses come from the SDK's chain registry. Without `FABSTIR_PAYER` t
 - "Answers" means `GET /v1/health` returns a 2xx with a status, as nodes ≥ 8.39.0 do; an older node reads as not
   answering.
 
+## Card mode: paid from the user's card credits (0.11.0)
+
+With `FABSTIR_CARD_SERVICE_URL` set, the daemon is paid from the card credits on the user's own Platformless AI
+account. There is no payer, no delegate key, no USDC, no gas and no chain write: the payment service opens each session
+from its vault and holds the deposit from the user's credits; the daemon joins the session, and closing it returns
+the unused part of the hold within about 15 seconds.
+
+### Connecting a computer
+
+```bash
+export FABSTIR_CARD_SERVICE_URL=https://fiat.fabstir.net/v1/fiat
+fabstir-orchestrator connect
+```
+
+`connect` prints a name for this computer, a short key id, a web address and an eight-letter code. Open the address,
+sign in, and type the code (it lasts ten minutes; a new one is shown when it runs out, for up to 30 minutes in all).
+`connect` waits, then prints the account this computer now pays from, and exits 0; anything else exits 1 with the
+reason on stderr. Run it again at any time: on a connected computer it only prints the account. Closing it before you
+approve keeps the key (and its name, kept beside it in `card.key.label`), so the code on your screen still works when
+you run it again. The key is never printed.
+
+- The name is your system's family and four random letters (`Linux K7QF`), never the host name. Set
+  `FABSTIR_DEVICE_LABEL` to choose your own (letters, digits, spaces, `.`, `_`, `-`; at most 40).
+- `fabstir-orchestrator disconnect` removes this computer from your account and deletes its key. If the service does
+  not answer, the key is kept: run it again, or remove the computer on the web page. Stop the daemon first: once the
+  key is gone, sessions it still holds can no longer be reported, and stay held until the service reclaims them.
+
+### Starting the daemon
+
+Start it as usual, with no goal argument. It refuses to start, with the reason, if:
+- `FABSTIR_PAYER` or `FABSTIR_PRIVATE_KEY` is also set (choose one way to pay), or `FABSTIR_S5_SEED` is set (it would
+  replace the identity that signs card sessions);
+- a goal is given (card mode serves the OpenAI routes only; orchestrate and A2A keep the other modes);
+- `FABSTIR_CREDITS_URL` is not set (the "no credits" answer names it);
+- this computer is not connected (no key file, or the service says it is not approved): run `connect`.
+
+If the payment service cannot be reached at start, the daemon serves but is not ready, and asks again every 5 s. It
+listens only after this check and the registry reads, so a start script polls and tolerates "connection refused".
+Delegate-mode settings it does not use (`FABSTIR_PAYMENT_TOKEN`, `FABSTIR_DELEGATE_KEY`, `FABSTIR_GASLESS`,
+`FABSTIR_AUTHORIZE_URL`) are named at start as ignored.
+
+`GET /v1/card/status` answers `{ mode: "card", ready, reason (when not ready), version, account, keyId, availableMicro,
+sessionCapMicro, dayLeftMicro, openSessions: [{ jobId, model, depositMicro, openedAt }] }`. Amounts are USDC
+micro-units as decimal strings, `null` until the first read (the route never waits on the payment service), and
+`openedAt` is milliseconds since the epoch. A start script waits for `ready: true`. To check the version before calling
+`connect`, read `version` from `node_modules/@fabstir/orchestrator/package.json`: do not ask the CLI, since an older
+daemon takes a word it does not know as a paid goal.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `FABSTIR_CARD_SERVICE_URL` | the payment service; selects card mode. `https://` (plain `http://` only on this computer) | none |
+| `FABSTIR_CREDITS_URL` | the page where the user buys credits, named in the "no credits" answer | none (required) |
+| `FABSTIR_CARD_KEY_FILE` | the card key, made by `connect` | `~/.fabstir/card.key` |
+| `FABSTIR_IDENTITY_KEY_FILE` | the identity key that signs this computer's session inits, made at first start | `~/.fabstir/identity.key` |
+| `FABSTIR_CARD_STATE_FILE` | the sessions opened and not yet seen ended | `~/.fabstir/card-sessions.json` |
+| `FABSTIR_DEVICE_LABEL` | this computer's name on the approval screen | `<system> <4 letters>` |
+| `FABSTIR_SESSION_DEPOSIT` | the most one session holds (USDC); each open holds the least of this, your session cap, what is available and what is left of the day | `2` |
+| `FABSTIR_MAX_TOTAL_DEPOSIT` | the daemon's own limit across open sessions (a delegate-era `0.01` is refused) | deposit × the larger of `FABSTIR_MAX_SESSIONS` and the number of models |
+| `FABSTIR_IDLE_CLOSE_MIN` | close a session unused this many minutes, so its credits are free for your other computers | `30` |
+| `FABSTIR_ALLOWED_HOSTNAMES` | extra names the daemon may be called by (comma list), e.g. `host.openshell.internal` | none |
+| `FABSTIR_HOST`, `FABSTIR_DEEP_MODEL`, `FABSTIR_FAST_MODEL`, `FABSTIR_OPENAI_PORT`, `FABSTIR_BIND`, `FABSTIR_RPC_URL`, `FABSTIR_STORAGE_REGION`, `FABSTIR_TOOL_FORMAT`, `FABSTIR_OPENAI_TRACE` | as in delegate mode | |
+
+The key files are created `0600` and refused if other users can read them (on Windows their permissions are not
+checked: they rely on your user profile). Never copy them to another computer: connect each computer on its own. Run
+one card daemon per state file. An empty setting counts as unset.
+
+### Only programs on this computer
+
+In card mode the daemon answers only requests whose `Host` is `127.0.0.1`, `localhost` or `[::1]` (any port), or a
+name in `FABSTIR_ALLOWED_HOSTNAMES`, and refuses any request that carries an `Origin` header. A web page you visit
+therefore cannot spend your credits through it (403 `CARD_LOCAL_ONLY`, naming the Host, one line in the log). OpenCode,
+curl and our scripts are not affected; neither is a port published from a container on 127.0.0.1. For an OpenShell
+sandbox, set `FABSTIR_ALLOWED_HOSTNAMES=host.openshell.internal`; `/v1/card/status` is never offered to a sandbox.
+
+### Hosts
+
+With `FABSTIR_HOST`, every session goes to that host; its access rule is checked by the payment service (403
+`CARD_HOST_REFUSED`), not by the daemon. Without it, the daemon picks among the hosts that serve the model, that the
+payment service lists, and that are not private, preferring hosts that do tool calling; a host that does not answer
+its health check is never funded.
+
+### What the client sees
+
+| Status | Code | When |
+|---|---|---|
+| 402 | `CARD_NO_CREDITS` | no credits left: buy credits at `FABSTIR_CREDITS_URL` |
+| 402 | `CARD_CREDITS_HELD` | credits held by sessions open on another computer or the web page; they return when those end |
+| 401 | `CARD_DISCONNECTED` | this computer was removed on the page (or its key expired): run `connect` again |
+| 429 | `CARD_DAILY_CAP`, `CARD_OPENS_RATE` | the day's limit; too many new sessions this minute |
+| 403 | `CARD_HOST_REFUSED`, `CARD_REFUSED` | the host or the service will not serve this account or model by card |
+| 402 | `CARD_NOT_ENOUGH_CREDITS` | as above when the service could not say which of the two |
+| 503 | `CARD_PAUSED`, `CARD_SERVICE_UNAVAILABLE`, `CARD_OPEN_UNCERTAIN`, `CARD_STOPPED`, `CARD_NO_HOST`, `CARD_HOST_UNREACHABLE`, `CARD_SESSION_CAP_LOW`, `CARD_NOT_READY` | paused by Platformless AI; the service cannot open now (open sessions go on working); a session did not open in time (it is followed up, and ended if it opened); new sessions stopped for ten minutes after two failed in a row; no host serves the model by card; the named host does not answer (nothing paid); the service's per-session cap is below 0.5 USDC; not ready |
+| 502 | `CARD_SESSION_SETUP_FAILED` | the session opened but the host did not take it; it was ended and its credits return |
+| 500 | `CARD_OPEN_BUG` | the daemon sent a request the service could not take: please report it |
+
+OpenCode stops on 401, 402 and 403 and retries 429 and 5xx a few times. A refusal is answered from memory for 15
+seconds, so after buying credits wait that long before asking again.
+
+A request a live session of its model can serve always goes through. A streamed request opens its session before the
+first byte, so a refusal has its own status; if credits run out in the same second elsewhere, the stream ends with an
+error event carrying the same code and message. While its session opens, a streamed request receives nothing: usually
+a few seconds, at worst (the service's answer stays uncertain) about six minutes before the 503.
+
+### What the daemon does with sessions
+
+- At most three session openings a minute, and one at a time per model (OpenCode's title and its chat share one
+  session); a refusal is answered from memory for 15 seconds (60 s for "too many openings" and "paused").
+- A session whose opening is uncertain is followed up with the service and ended if it did open, also after a crash.
+- A session is closed (code 1000) when it fails, when the host settles it, after 30 idle minutes, and at 3 h 45 min;
+  one that never served a turn is reported to the payment service instead. Nothing is ever settled on chain.
+- Ctrl-C or SIGTERM closes every session within five seconds. After a crash, the next start reports the sessions the
+  state file still lists, so your credits are not held until the service's reclaim.
+
 ## Using a coding agent (OpenCode)
 
 Print a ready `opencode.json` for the daemon. Run it where the daemon's environment is set, since it reads the models

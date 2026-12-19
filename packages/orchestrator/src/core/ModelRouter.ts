@@ -9,10 +9,14 @@ export class ModelRouter {
   private readonly host?: string;
   private availableModels: string[] = [];
 
-  constructor(sdk: FabstirSDKCore, models: { fast?: string; deep?: string }, opts: { host?: string } = {}) {
+  /** Card mode (0.11.0 CK1 D12): a host's access rule concerns the user's account and the payment service checks it. */
+  private readonly card: boolean;
+
+  constructor(sdk: FabstirSDKCore, models: { fast?: string; deep?: string }, opts: { host?: string; card?: boolean } = {}) {
     this.sdk = sdk;
     this.models = models;
     this.host = opts.host;
+    this.card = opts.card === true;
   }
 
   async initialize(): Promise<void> {
@@ -46,7 +50,8 @@ export class ModelRouter {
           throw new Error(`Host ${this.host} (FABSTIR_HOST) does not serve the configured ${role} model "${model}"`);
         }
       }
-      if (!hostAdmits(info.metadata, account())) {
+      // In card mode the named host is taken as named: never compared with the daemon's own key (HOST_PRIVATE comes from the service)
+      if (!this.card && !hostAdmits(info.metadata, account())) {
         throw new Error(`Host ${this.host} (FABSTIR_HOST) is private and does not admit account ${account() ?? '(none)'}, `
           + 'the account that funds its sessions (the payer under a delegate)');
       }
