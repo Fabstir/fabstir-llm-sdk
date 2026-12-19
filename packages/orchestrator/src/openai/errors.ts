@@ -1,6 +1,7 @@
 // Why a request failed (0.9.2 E1/E2, IMPLEMENTATION-ORCHESTRATOR-OPENAI-DAEMON Addendum 2). SDK errors carry their
 // real reason in a cause (`cause`, or `details.cause`), so the top message alone can say little: the chain goes into
 // the reply and into one stderr line per failed request, with any session / job id. Prompts and keys are never logged.
+import { CARD_ANSWERS, CardError } from '../card/card-refusals';
 
 export interface FailureDescription {
   message: string;
@@ -72,7 +73,7 @@ export function failureMessage(d: FailureDescription): string {
  * session goes back to the pool. TOOL_CALLING_UNAVAILABLE: a host that does not take tools (node 8.70.0, qwen4).
  * IMAGE_INPUT_BUSY is worth sending again in a moment. Read only from the error's own code, as sdk-core types them.
  */
-const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: string; retire?: boolean }> = new Map([
+const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: string; retire?: boolean }> = new Map<string, { status: number; type: string; code?: string; retire?: boolean }>([
   // 0.10.2 O1 (node 8.75.0 deposit guard): a used-up deposit takes no more turns, so the session goes and the client's
   // retry (503) gets a new one; a deposit the host could not read is read again next turn, on the same session.
   ['DEPOSIT_EXHAUSTED', { status: 503, type: 'server_error', retire: true }],
@@ -94,6 +95,8 @@ const HOST_REFUSALS: ReadonlyMap<string, { status: number; type: string; code?: 
   ['IMAGE_INPUT_FAILED', { status: 400, type: 'invalid_request_error' }],
   ['IMAGE_INPUT_TOO_MANY', { status: 400, type: 'invalid_request_error' }],
   ['IMAGE_INPUT_BUSY', { status: 429, type: 'rate_limit_error' }],
+  // CK1 D31 (card mode, 0.11.0): the payment service's refusals and the daemon's own, before any session exists
+  ...Object.entries(CARD_ANSWERS).map(([code, a]) => [code, { status: a.status, type: a.type }] as [string, { status: number; type: string }]),
 ]);
 
 /** The answer for a host refusal (`hostRefusal(err) !== undefined` also means: keep the session), else undefined. */
@@ -108,7 +111,9 @@ export function failureBody(err: any): { message: string; type: string; code?: s
   const d = describeFailure(err);
   const refusal = hostRefusal(err);
   const code = refusal?.code ?? d.code;
-  let message = failureMessage(d);
+  // A card refusal's text is ours (fixed words, the configured credits page, the service's reason word): sent whole, so
+  // "buy credits at <FABSTIR_CREDITS_URL>" keeps its address (CK1 D31). Logs still redact it.
+  let message = err instanceof CardError ? err.message : failureMessage(d);
   // The two counts of a context refusal (sdk-core ContextLimitError), so the client can tell how much to cut
   if (d.code === 'TOKEN_LIMIT_EXCEEDED' && Number.isFinite(err?.promptTokens) && Number.isFinite(err?.contextWindowSize)) {
     message = `${message} (the conversation is ${err.promptTokens} tokens; the model's window is ${err.contextWindowSize})`;

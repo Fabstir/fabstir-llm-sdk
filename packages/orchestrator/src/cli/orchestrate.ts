@@ -18,6 +18,8 @@ import { openShellProfileFromArgs } from '../openshell/profile';
 import { openCodeConfigFromArgs, prepareHostSummaryLog } from '../opencode/config';
 import { parseToolFormat, ToolFormatSetting } from '../openai/converter';
 import { resolveModel } from '../openai/model-alias';
+import { isCardCommand, runCardCommand } from '../card/card-cli';
+import { runCardDaemon } from '../card/card-daemon';
 
 /** CDP base-sepolia 4337 endpoint (the one chat uses) — the zero-config bundler/paymaster default. */
 export const CDP_BASE_SEPOLIA_RPC = 'https://api.developer.coinbase.com/rpc/v1/base-sepolia';
@@ -125,6 +127,18 @@ export async function runCLI(argv: string[]): Promise<void> {
       console.error(err?.message ?? String(err));
       process.exit(1);
     }
+    return;
+  }
+  // connect / disconnect (CK1 D7): commands of their own, before the payer check and before any goal is read
+  if (isCardCommand(argv[2])) {
+    process.exitCode = await runCardCommand(argv[2], argv.slice(3), process.env);
+    return;
+  }
+  // Card mode (CK1): chosen by FABSTIR_CARD_SERVICE_URL, before the payer check; it refuses a goal and every payer setting
+  // An empty value is unset: a compose file passes an unset variable through as "" (review round 1)
+  if (process.env.FABSTIR_CARD_SERVICE_URL) {
+    const started = await runCardDaemon(argv.slice(2), process.env);
+    if (typeof started === 'number') process.exitCode = started;
     return;
   }
   const privateKey = process.env.FABSTIR_PRIVATE_KEY;

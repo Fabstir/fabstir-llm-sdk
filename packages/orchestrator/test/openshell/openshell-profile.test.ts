@@ -7,6 +7,7 @@ import { join } from 'path';
 import { OpenAIServer } from '../../src/openai/OpenAIServer';
 import { DelegateControlPlane } from '../../src/delegate/control-plane';
 import { DAEMON_ROUTES, CONTROL_PLANE_PATTERN, openShellProfile, openShellProfileFromArgs } from '../../src/openshell/profile';
+import { mountCardStatus, CARD_STATUS_PATH } from '../../src/card/status-route';
 
 const TESTED = readFileSync(join(__dirname, 'fabstir-openai.tested.yaml'), 'utf8');
 
@@ -14,6 +15,8 @@ const TESTED = readFileSync(join(__dirname, 'fabstir-openai.tested.yaml'), 'utf8
 function registeredRoutes(): { method: string; path: string }[] {
   const server = new OpenAIServer({ pool: {} as any, modelRouter: { getAvailableModels: () => [] }, config: {} as any, gate: { check: async () => ({ authorized: true, allowanceRemaining: 1n }) } });
   new DelegateControlPlane({ sdk: {} as any, delegateAddress: '0x' + '1'.repeat(40), chainId: 84532 }).mount(server.app);
+  // Card mode's status route (0.11.0 CK1 D32): a control route, never in the sandbox allowlist
+  mountCardStatus(server.app, { ready: () => true, reason: () => undefined, version: () => '0', account: () => undefined, keyId: () => undefined, headroom: () => undefined, sessions: () => [] });
   const out: { method: string; path: string }[] = [];
   for (const layer of (server.app as any)._router.stack) {
     if (!layer.route) continue;
@@ -28,7 +31,7 @@ describe('R1 — every daemon route is classified', () => {
     expect(routes.length).toBeGreaterThanOrEqual(6);
     for (const r of routes) {
       const known = DAEMON_ROUTES.some((d) => d.method === r.method && d.path === r.path);
-      const control = r.path.startsWith('/v1/delegate/');
+      const control = r.path.startsWith('/v1/delegate/') || r.path.startsWith('/v1/card/');
       expect(known || control, `${r.method} ${r.path} has no OpenShell classification`).toBe(true);
     }
   });
@@ -36,6 +39,14 @@ describe('R1 — every daemon route is classified', () => {
   it('every classified route is really registered (the table cannot drift the other way)', () => {
     const routes = registeredRoutes();
     for (const d of DAEMON_ROUTES) expect(routes, `${d.method} ${d.path}`).toContainEqual({ method: d.method, path: d.path });
+  });
+});
+
+describe('CK1: the card status route', () => {
+  it('is registered as a control route and offered to no sandbox, with every option on', () => {
+    expect(registeredRoutes()).toContainEqual({ method: 'GET', path: CARD_STATUS_PATH });
+    expect(DAEMON_ROUTES.some((d) => d.path.startsWith('/v1/card/'))).toBe(false);
+    expect(openShellProfile({ port: 13457, images: true, summary: true })).not.toContain('/v1/card');
   });
 });
 

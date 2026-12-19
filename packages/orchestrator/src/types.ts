@@ -42,6 +42,27 @@ export interface OrchestratorConfig {
    */
   delegatePayer?: string;
   x402?: { pricing?: X402PricingConfig; budget?: X402BudgetConfig; signerProvider?: any; usdcAddress?: string };
+  /**
+   * Card mode (orchestrator 0.11.0, CK1): sessions are opened by the payment service from the user's card credits and
+   * ended by closing their socket (or reporting them). The pool then never builds an SDK, never signs, never settles.
+   */
+  card?: CardBranch;
+}
+
+/** The pool's card branch (CK1 D19, D22-D24): how a card session opens, ends and ages. */
+export interface CardBranch {
+  open(model: string, remainingBudgetMicro: bigint): Promise<{ adapter: import('./core/SessionAdapter').SessionAdapter; session: OrchestratorSession; depositUsdc: number }>;
+  /** End a session: close its socket, report it when it never served a turn. Never a chain write. */
+  retire(adapter: import('./core/SessionAdapter').SessionAdapter, session: OrchestratorSession): Promise<void>;
+  isSettled(adapter: import('./core/SessionAdapter').SessionAdapter): boolean;
+  openedAt(adapter: import('./core/SessionAdapter').SessionAdapter): number;
+  /** Called when the host settles a session (onSessionSettled), so a cached one is retired at once. */
+  onSettled(handler: (adapter: import('./core/SessionAdapter').SessionAdapter) => void): void;
+  now(): number;
+  /** Retire a cached session idle this long (FABSTIR_IDLE_CLOSE_MIN). */
+  idleMs: number;
+  /** Retire a session this old, when idle (3 h 45 min). */
+  maxAgeMs: number;
 }
 
 // --- Task Types ---

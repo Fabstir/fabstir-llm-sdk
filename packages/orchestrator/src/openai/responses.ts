@@ -5,7 +5,7 @@ import { randomUUID } from 'crypto';
 import type { SessionPool } from '../core/SessionPool';
 import { createThinkSplitter, splitThink } from './think-stripper';
 import { ToolCallParser, normalizeToolName } from './tool-parser';
-import { sendOpenAIError } from './chat-completions';
+import { sendOpenAIError, preparedForStream } from './chat-completions';
 import { resolveModel, ModelAliases } from './model-alias';
 import { toolsSystemBlock, renderToolCall, toolFormatFor, ToolFormat, ToolFormatSetting } from './converter';
 import { failureBody, hostRefusal, logFailure, RequestError } from './errors';
@@ -101,7 +101,7 @@ function makeSse() {
 export class ResponsesHandler {
   private readonly queue = new ModelQueue();
 
-  constructor(private readonly deps: { pool: SessionPool; config: ResponsesConfig }) {}
+  constructor(private readonly deps: { pool: SessionPool; config: ResponsesConfig; prepare?: (model: string) => Promise<void> }) {}
 
 
   private async run(model: string, prompt: string, onToken?: (t: string) => void, signal?: AbortSignal, sampling?: { temperature?: number; maxTokens?: number; webSearch?: boolean }, plan?: ToolCallingPlan): Promise<{ response: string; tokensUsed: number; finishReason?: string; outcome?: ToolCallingOutcome }> {
@@ -187,7 +187,12 @@ export class ResponsesHandler {
     const ticket = this.queue.reserve(model);
     if (!ticket) return sendOpenAIError(res, 429, 'rate_limit_error', `Too many requests are waiting for ${model}; retry shortly`);
     try {
-      if (body.stream === true) await this.handleStreaming(res, model, prompt, inputTokens, tools, sampling, ticket, plan);
+      if (body.stream === true) {
+        // Card mode (CK1 D30): the session opened before the stream's first byte
+        if (await preparedForStream(this.deps.prepare, model, res, 'responses (stream)')) {
+          await this.handleStreaming(res, model, prompt, inputTokens, tools, sampling, ticket, plan);
+        }
+      }
       else await this.handleNonStreaming(res, model, prompt, inputTokens, tools, sampling, ticket, plan);
     } finally {
       ticket.release();

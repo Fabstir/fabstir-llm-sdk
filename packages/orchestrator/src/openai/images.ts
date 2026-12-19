@@ -4,7 +4,7 @@ import type { SessionPool } from '../core/SessionPool';
 import type { OpenAIImageRequest } from './types';
 import { sendOpenAIError } from './chat-completions';
 import { resolveModel, ModelAliases } from './model-alias';
-import { failureBody, logFailure, redactUrls } from './errors';
+import { failureBody, hostRefusal, logFailure, redactUrls } from './errors';
 import { imageCountProblem, modelProblem } from './validate';
 
 const SIZE_MAP: Record<string, string> = {
@@ -57,7 +57,9 @@ export class ImagesHandler {
     } catch (err: any) {
       // Before 0.9.2 this escaped the handler and the request never got an answer.
       logFailure('images', model, err);
-      res.status(err?.code === 'CAP_EXCEEDED_ALLOWANCE' ? 402 : 500).json({ error: failureBody(err) });   // 402: as the gate (0.10.3 G1)
+      // 402: as the gate (0.10.3 G1). A card refusal (CK1 D31) with its own status; delegate answers unchanged.
+      const card = typeof err?.code === 'string' && err.code.startsWith('CARD_') ? hostRefusal(err) : undefined;
+      res.status(card?.status ?? (err?.code === 'CAP_EXCEEDED_ALLOWANCE' ? 402 : 500)).json({ error: failureBody(err) });
       return;
     }
     let holding = true; // guards against double-release if a re-acquire throws
